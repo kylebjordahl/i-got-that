@@ -15,7 +15,7 @@ import {
   memberCalendars,
 } from '@igt/db';
 import {
-  buildTextEmailMime,
+  buildHtmlEmailMime,
   type DeliveryEvent,
   type DeliveryTarget,
   EmailImipProvider,
@@ -25,6 +25,7 @@ import {
 import { geoKey, type EmailOutputEventKind, type EmailOutputFilters } from '@igt/domain';
 import type { Outbox } from '../lib/email.js';
 import { randomToken, sha256hex } from '../lib/crypto.js';
+import { transactionalEmailHtml } from '../lib/email-template.js';
 import {
   claimedTaskMeta,
   type ClaimedTaskMeta,
@@ -578,23 +579,34 @@ export async function sendVerification(
     createdAt: now,
   });
   const link = `${opts.linkBase}/email-outputs/verify/${raw}`;
+  const who = opts.requesterIsMember
+    ? `${opts.requesterName} wants to send you calendar invites for their schedule.`
+    : `${opts.requesterName} wants to send you calendar invites for ${opts.memberName}'s schedule.`;
+  const heading = `Confirm invites for ${opts.memberName}`;
+  const expiry = "Didn't expect this? Ignore it. The link expires in 48 hours.";
   await outbox.send(
-    buildTextEmailMime({
+    buildHtmlEmailMime({
       from: outbox.from,
       to: opts.output.email,
       subject: `Confirm calendar invites for ${opts.memberName}`,
       text: [
-        opts.requesterIsMember
-          ? `${opts.requesterName} wants to send you calendar invites for their schedule.`
-          : `${opts.requesterName} wants to send you calendar invites for ${opts.memberName}'s schedule.`,
+        who,
         '',
         'Nothing will be sent unless you confirm here:',
         link,
         '',
-        "If you weren't expecting this, ignore it — the link expires in 48 hours.",
+        expiry,
         '',
         `Never get calendar invites or confirmation requests at this address: ${optOut}`,
       ].join('\n'),
+      html: transactionalEmailHtml({
+        preheader: who,
+        heading,
+        paragraphs: [who, 'Nothing is sent unless you confirm.'],
+        button: { label: 'Confirm', url: link },
+        footnote: expiry,
+        footerLink: { label: 'Never get these at this address', url: optOut },
+      }),
       headers: unsubscribeHeaders(optOut),
     }),
     opts.output.email,

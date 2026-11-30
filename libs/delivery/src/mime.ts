@@ -96,6 +96,39 @@ export function buildInviteEmailMime(opts: {
   ].join('\r\n');
 }
 
+/**
+ * A multipart/alternative message: plain text first, HTML last (the last part
+ * is the one a client prefers, RFC 2046 §5.1.4). The text part must stand on
+ * its own — it is what a text-only client and a screen-reader preview show.
+ */
+export function buildHtmlEmailMime(opts: {
+  from: string;
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+  headers?: ExtraHeaders;
+}): string {
+  const boundary = `igt-${crypto.randomUUID()}`;
+  return [
+    ...envelope(opts),
+    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+    '',
+    `--${boundary}`,
+    'Content-Type: text/plain; charset=UTF-8',
+    'Content-Transfer-Encoding: base64',
+    '',
+    base64Body(opts.text),
+    `--${boundary}`,
+    'Content-Type: text/html; charset=UTF-8',
+    'Content-Transfer-Encoding: base64',
+    '',
+    base64Body(opts.html),
+    `--${boundary}--`,
+    '',
+  ].join('\r\n');
+}
+
 /** A plain-text message (e.g. an address-verification mail). */
 export function buildTextEmailMime(opts: {
   from: string;
