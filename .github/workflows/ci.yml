@@ -64,9 +64,10 @@ jobs:
 
   # The only gate that actually exercises Gradle, the manifest merge, the two
   # flavors and every plugin's Android half — `analyze`/`test` above are pure
-  # Dart and would pass with a broken build.gradle.kts. A debug APK is the
-  # cheapest command that does all of that; the release AAB path is exercised
-  # by the deploy workflow. Deliberately NOT behind an Nx-affected check: PR
+  # Dart and would pass with a broken build.gradle.kts. Debug APKs cover that
+  # cheaply; a release app bundle then covers what only release runs (R8,
+  # symbol stripping, bundle packaging), which used to surface only at deploy
+  # time. Deliberately NOT behind an Nx-affected check: PR
   # checks here stay unfiltered so they never report as a stuck "expected"
   # check.
   android:
@@ -102,11 +103,11 @@ jobs:
       - name: Build debug APK (prod)
         working-directory: apps/mobile
         run: flutter build apk --debug --flavor prod
-      # A release build runs tasks a debug build skips, notably
-      # `lintVital*Release` over every plugin module. Those only ran at deploy
-      # time, so #308's toolchain bump broke every staging Play build while
-      # this job stayed green. No upload key here: the release build type
-      # falls back to the debug key (android/app/build.gradle.kts).
+      # A release build runs tasks a debug build skips (R8, symbol stripping,
+      # bundle packaging, and release lint when it's on). Those only ran at
+      # deploy time, so #308's toolchain bump broke every staging Play build
+      # while this job stayed green. No upload key here: the release build
+      # type falls back to the debug key (android/app/build.gradle.kts).
       - name: Build release app bundle (staging)
         working-directory: apps/mobile
         run: flutter build appbundle --release --flavor staging
