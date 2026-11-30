@@ -164,6 +164,18 @@ android {
             }
         }
     }
+
+    // No lint pass in release builds. Since #308 (AGP 9.3.1, Kotlin 2.4.20),
+    // `lintVitalAnalyzeRelease` crashes inside lint itself while parsing a
+    // plugin's Javadoc (`NoSuchMethodError` in `JavaDocParser`, first seen in
+    // google_sign_in_android), which failed every release build before it
+    // produced an AAB. It's lint's own failure, not a finding. With this off,
+    // nothing runs release lint, so nothing will say when it's fixed: after an
+    // AGP or Kotlin bump, set this back to true on a branch and let the CI
+    // Android job's release app bundle build show whether lint passes.
+    lint {
+        checkReleaseBuilds = false
+    }
 }
 
 kotlin {
