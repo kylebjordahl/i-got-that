@@ -102,3 +102,11 @@ jobs:
       - name: Build debug APK (prod)
         working-directory: apps/mobile
         run: flutter build apk --debug --flavor prod
+      # A release build runs tasks a debug build skips, notably
+      # `lintVital*Release` over every plugin module. Those only ran at deploy
+      # time, so #308's toolchain bump broke every staging Play build while
+      # this job stayed green. No upload key here: the release build type
+      # falls back to the debug key (android/app/build.gradle.kts).
+      - name: Build release app bundle (staging)
+        working-directory: apps/mobile
+        run: flutter build appbundle --release --flavor staging
