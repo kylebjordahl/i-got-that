@@ -601,6 +601,7 @@ export async function sendVerification(
       ].join('\n'),
       html: transactionalEmailHtml({
         preheader: who,
+        logoUrl: opts.linkBase ? `${opts.linkBase}/email/logo.png` : undefined,
         heading,
         paragraphs: [who, 'Nothing is sent unless you confirm.'],
         button: { label: 'Confirm', url: link },

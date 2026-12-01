@@ -837,6 +837,15 @@ describe('unsubscribing', () => {
     ).rejects.toThrow(/unsubscribed/);
   });
 
+  it('serves the mail logo publicly as a small cacheable PNG', async () => {
+    const res = await call('/email/logo.png');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('image/png');
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    expect(Array.from(bytes.slice(1, 4))).toEqual([0x50, 0x4e, 0x47]);
+    expect(bytes.length).toBeLessThan(40_000);
+  });
+
   it('an unknown token is refused', async () => {
     expect((await call('/email/unsubscribe/deadbeef', { method: 'POST' })).status).toBe(404);
   });
@@ -866,6 +875,8 @@ describe('verification mail wording', () => {
     const html = lastMailTo('html@example.com', 'text/html');
     expect(html).toContain(`/email-outputs/verify/${devToken}`);
     expect(html).toContain('>Confirm</a>');
+    // No absolute origin in tests, so no logo (a relative URL can't load in a mail).
+    expect(html).not.toContain('<img');
     expect(html).toContain('background:#15121b');
     expect(html).toContain('Kyle &lt;b&gt;&quot;&amp;');
     expect(html).not.toContain('<b>');

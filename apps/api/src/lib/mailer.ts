@@ -5,10 +5,11 @@
  * captures the most recent token so local dev and tests can complete the flow
  * without a mailbox.
  */
-import { buildTextEmailMime } from '@igt/delivery';
+import { buildHtmlEmailMime } from '@igt/delivery';
 import type { MagicLinkPurpose } from '@igt/domain';
 import type { Bindings } from '../env.js';
-import { emailEnabled, getOutbox, type Outbox } from './email.js';
+import { emailEnabled, emailLinkBase, getOutbox, type Outbox } from './email.js';
+import { transactionalEmailHtml } from './email-template.js';
 
 export interface MagicLinkMessage {
   to: string;
@@ -62,27 +63,44 @@ export class OutboxMailer implements Mailer {
     private readonly outbox: Outbox,
     /** Where the link opens the app (see lib/hosts.ts#appLinkBase). */
     private readonly appBase: string,
+    /** Absolute URL of the mark for the mail header; empty ⇒ no logo. */
+    private readonly logoUrl = '',
   ) {}
 
   async sendMagicLink(message: MagicLinkMessage): Promise<void> {
     const linking = message.purpose === 'link';
     const link = magicLinkUrl(this.appBase, message.token, message.purpose);
+    const subject = linking
+      ? 'Add this email to your I Got That account'
+      : 'Your I Got That sign-in link';
+    const lead = linking
+      ? 'Open this link where you are signed in to I Got That to add this address as a way to sign in:'
+      : 'Open this link to sign in to I Got That:';
+    const expiry = "Works once, expires in 15 minutes. Didn't ask for this? Ignore it.";
     await this.outbox.send(
-      buildTextEmailMime({
+      buildHtmlEmailMime({
         from: this.outbox.from,
         to: message.to,
-        subject: linking
-          ? 'Add this email to your I Got That account'
-          : 'Your I Got That sign-in link',
+        subject,
         text: [
-          linking
-            ? 'Open this link where you are signed in to I Got That to add this address as a way to sign in:'
-            : 'Open this link to sign in to I Got That:',
+          lead,
           link,
           '',
           'It works once and expires in 15 minutes.',
           "If you didn't ask for this, ignore this email — nobody can use the link without it.",
         ].join('\n'),
+        html: transactionalEmailHtml({
+          logoUrl: this.logoUrl || undefined,
+          preheader: linking ? 'Add this address to your account.' : 'Your one-time sign-in link.',
+          heading: linking ? 'Add this email' : 'Sign in',
+          paragraphs: [
+            linking
+              ? 'Open this where you are signed in to add this address as a way to sign in.'
+              : 'Tap the button to sign in to I Got That.',
+          ],
+          button: { label: linking ? 'Add email' : 'Sign in', url: link },
+          footnote: expiry,
+        }),
       }),
       message.to,
     );
@@ -99,7 +117,11 @@ export function getMailer(
   appBase?: string | null,
 ): Mailer {
   if (emailEnabled(env) && env.PUBLIC_ORIGIN) {
-    return new OutboxMailer(getOutbox(env), appBase ?? env.PUBLIC_ORIGIN);
+    return new OutboxMailer(
+      getOutbox(env),
+      appBase ?? env.PUBLIC_ORIGIN,
+      `${emailLinkBase(env)}/email/logo.png`,
+    );
   }
   return new DevMailer(env.ALLOW_DEV_TOKENS === 'true');
 }

@@ -11,6 +11,8 @@ import { escapeHtml } from './site-page.js';
 export function transactionalEmailHtml(opts: {
   /** Inbox preview line (hidden in the body). */
   preheader: string;
+  /** Absolute URL of the app mark; omitted ⇒ wordmark only (relative URLs can't load in a mail). */
+  logoUrl?: string;
   heading: string;
   /** Short paragraphs, plain text. */
   paragraphs: string[];
@@ -41,7 +43,12 @@ export function transactionalEmailHtml(opts: {
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="${BRAND.bg}" style="background:${BRAND.bg};">
 <tr><td align="center" style="padding:24px 16px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:480px;">
-<tr><td style="padding:0 4px 16px;font:700 15px/1 ${font};color:${BRAND.indigo};letter-spacing:.02em;">I Got That</td></tr>
+<tr><td style="padding:0 4px 16px;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+${opts.logoUrl ? `<td style="padding-right:10px;"><img src="${e(opts.logoUrl)}" width="32" height="32" alt="" style="display:block;border:0;border-radius:8px;"></td>` : ''}
+<td style="font:700 15px/1 ${font};color:${BRAND.indigo};letter-spacing:.02em;">I Got That</td>
+</tr></table>
+</td></tr>
 <tr><td bgcolor="${BRAND.card}" style="background:${BRAND.card};border:1px solid ${BRAND.border};border-radius:16px;padding:24px 20px;">
 <h1 style="margin:0 0 14px;font:700 22px/1.25 ${font};color:${BRAND.text};">${e(opts.heading)}</h1>
 ${opts.paragraphs.map(para).join('\n')}

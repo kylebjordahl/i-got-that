@@ -18,6 +18,7 @@ import { type Context, Hono } from 'hono';
 import type { HonoEnv } from '../env.js';
 import { emailEnabled, emailLinkBase, getOutbox } from '../lib/email.js';
 import { actionPage } from '../lib/action-page.js';
+import { logoPngBytes } from '../lib/logo.js';
 import { requireFamilyMember } from '../middleware/auth.js';
 import {
   consumeVerification,
@@ -408,6 +409,14 @@ emailVerifyRoutes.post('/verify/:token', async (c) => {
  * this one address.
  */
 export const emailUnsubscribeRoutes = new Hono<HonoEnv>();
+
+/** The mark in the header of outbound mail (public; see lib/logo.ts). */
+emailUnsubscribeRoutes.get('/logo.png', (c) =>
+  c.body(logoPngBytes(), 200, {
+    'Content-Type': 'image/png',
+    'Cache-Control': 'public, max-age=604800, immutable',
+  }),
+);
 
 emailUnsubscribeRoutes.get('/unsubscribe/:token', async (c) => {
   const recipient = await recipientByToken(getDb(c.env.DB), c.req.param('token'));
