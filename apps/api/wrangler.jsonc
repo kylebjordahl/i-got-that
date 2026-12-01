@@ -148,10 +148,6 @@
                 // apps/api/src/index.ts#hostRole.
                 "PUBLIC_ORIGIN": "https://app.staging.igt.fyi",
                 "SITE_ORIGIN": "https://www.staging.igt.fyi",
-                // Moved to igt.fyi on staging first, to check that calendar clients
-                // still apply updates and cancellations to invites sent from the
-                // old address (docs/DEPLOYMENT.md § Outbound email). Production
-                // stays on igt.kylebjordahl.com until that's confirmed.
                 "ORGANIZER_EMAIL": "noreply.staging@igt.fyi",
                 // Allowed Apple `aud`s: the native iOS bundle id + the web Services ID.
                 "APPLE_CLIENT_IDS": "com.kylebjordahl.igt.staging,com.kylebjordahl.igt.web.staging",
@@ -240,7 +236,7 @@
                 // apps/api/src/index.ts#hostRole.
                 "PUBLIC_ORIGIN": "https://app.igt.fyi",
                 "SITE_ORIGIN": "https://www.igt.fyi",
-                "ORGANIZER_EMAIL": "noreply@igt.kylebjordahl.com",
+                "ORGANIZER_EMAIL": "noreply@igt.fyi",
                 // Allowed Apple `aud`s: the native iOS bundle id + the web Services ID.
                 "APPLE_CLIENT_IDS": "com.kylebjordahl.igt,com.kylebjordahl.igt.web",
                 "APPLE_WEB_CLIENT_ID": "com.kylebjordahl.igt.web",
@@ -306,9 +302,8 @@
                 ],
             },
             // Outbound mail (Cloudflare Email Service). Needs Workers Paid and
-            // igt.kylebjordahl.com onboarded as a sending domain — see
-            // docs/DEPLOYMENT.md § Outbound email. ORGANIZER_EMAIL above must be
-            // on that domain.
+            // igt.fyi onboarded as a sending domain — see docs/DEPLOYMENT.md
+            // § Outbound email. ORGANIZER_EMAIL above must be on that domain.
             "send_email": [{ "name": "EMAIL" }],
             // Per-request telemetry (middleware/telemetry.ts). The dataset is created
             // on first write; needs Workers Paid.

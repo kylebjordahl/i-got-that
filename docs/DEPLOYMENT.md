@@ -824,19 +824,16 @@ binding is accepted before them.
 1. **Workers Paid plan** (Workers & Pages → Plans). The free plan can only mail
    addresses verified in your own Cloudflare account.
 2. **Onboard the sending domain**: Compute → Email Service → Email Sending →
-   *Onboard Domain* for each sender domain (`igt.fyi`, `igt.kylebjordahl.com`). Cloudflare writes and locks its
+   *Onboard Domain* for each sender domain (`igt.fyi`, and the legacy `igt.kylebjordahl.com`). Cloudflare writes and locks its
    own SPF, DKIM, DMARC and `cf-bounce` MX records. Don't also declare them in
    Terraform. Verification usually takes 5–15 minutes.
 3. **Check the senders** match an onboarded domain: `ORGANIZER_EMAIL` is
-   `noreply.staging@igt.fyi` (staging) and `noreply@igt.kylebjordahl.com`
-   (production). Both domains are onboarded. Production stays on the legacy
-   domain for now: every invite already sent names that address as
-   ORGANIZER, and whether calendar clients still apply updates and
-   cancellations from a different organizer is untested. Staging moved first
-   to test exactly that: take an invite sent from the old address, update and
-   cancel its event after the switch, and check Gmail, iCloud and Outlook
-   apply both. Only then move production, which is just the
-   `ORGANIZER_EMAIL` change. `PUBLIC_ORIGIN` must be set too:
+   `noreply.staging@igt.fyi` (staging) and `noreply@igt.fyi` (production).
+   Invites sent before the move to `igt.fyi` name
+   `noreply@igt.kylebjordahl.com` as ORGANIZER, so updates and cancellations
+   to them now come from a different organizer address. Keep
+   `igt.kylebjordahl.com` onboarded as a sending domain anyway, so going back
+   is only the `ORGANIZER_EMAIL` change. `PUBLIC_ORIGIN` must be set too:
    verification and unsubscribe links are built from it.
 4. **Deploy staging** and try it: add an email output for your own address,
    confirm the link, claim a task, and check the invite arrives with SPF/DKIM
