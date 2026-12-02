@@ -36,10 +36,11 @@ Routing / KV later). Keep binding names in sync between the two.
    - **Account · D1 · Edit** (create DBs + apply migrations)
    - **Account · Queues · Edit** (delivery queue + dead-letter queue)
    - **Account · Workers R2 Storage · Edit** (Terraform state bucket; see §4)
-   - **Account · Email Routing · Edit** *(only once you wire inbound RSVP email)*
    - **Zone · DNS · Edit** + **Zone · Workers Routes · Edit** *(only if you put
      the API on a custom domain — see §6)*
    - **Zone · Zone WAF · Edit** (edge rate limiting rules — see §9)
+   - **Zone · Zone Settings · Edit** + **Zone · Email Routing Rules · Edit** on
+     `igt.fyi` (inbound calendar replies — see §12)
    Scope it to your account (and the specific zone, if using a custom domain).
 
 ### 2. GitHub repository secrets
@@ -853,6 +854,34 @@ verification and invite mail carries a link (and RFC 8058 one-click
 `List-Unsubscribe` headers) to `/api/email/unsubscribe/<token>`. Opting out
 stops everything from every output to that address, in every family, and
 blocks new confirmation requests to it. The page it lands on offers an undo.
+
+**Replies to the organizer** (accepting an invite) are received and dropped.
+Every invite names `ORGANIZER_EMAIL` as ORGANIZER and asks for an RSVP, so
+accepting one makes the recipient's calendar mail a reply to that address;
+with nothing receiving mail there, the reply bounced back to whoever accepted.
+Terraform enables Cloudflare Email Routing on `igt.fyi`
+(`cloudflare_email_routing_dns`, in staging's state since the zone is shared)
+and adds a Drop rule for each environment's organizer address
+(`cloudflare_email_routing_rule.organizer_replies`). Enabling it makes
+Cloudflare write and lock its own MX, SPF and DKIM records on the `igt.fyi`
+apex; it doesn't touch the Email Sending records on `cf-bounce`. There is no
+catch-all, so mail to any other `igt.fyi` address is rejected.
+
+- **Before merging a change that adds these resources** (or a fresh account's
+  first deploy), give the CI API token **Zone · Zone Settings · Edit** and
+  **Zone · Email Routing Rules · Edit** on `igt.fyi` (§1). Without them the
+  "Terraform apply" step fails and the deploy stops there.
+- **Changing an organizer address** means changing its entry in
+  `local.organizer_email` (`infra/terraform/main.tf`) along with
+  `ORGANIZER_EMAIL`, or replies to it are rejected.
+- **The legacy `igt.kylebjordahl.com` sender can't get this.** Email Routing
+  needs exclusive control of a zone's apex MX, and `kylebjordahl.com` receives
+  iCloud mail. Production's replies keep bouncing until production moves to
+  `noreply@igt.fyi` (step 3 above; its rule is already in place), and an
+  invite sent from the old address keeps naming it until it is re-sent from
+  the new one.
+- Replies are thrown away unread. Recording RSVPs means pointing the rule at
+  the Worker instead (issue #10).
 
 ## Day-to-day flow
 

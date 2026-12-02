@@ -1,7 +1,7 @@
 variable "cloudflare_api_token" {
   type        = string
   sensitive   = true
-  description = "Cloudflare API token with D1/Queues/Workers/Email permissions."
+  description = "Cloudflare API token with the D1/Queues/Workers/zone permissions in docs/DEPLOYMENT.md §1."
 }
 
 variable "cloudflare_account_id" {
