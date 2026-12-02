@@ -5,7 +5,12 @@ export { DeliveryHttpError } from './errors.js';
 export { EmailImipProvider, type EmailSender, unsubscribeHeaders } from './email.js';
 export { GoogleCalendarProvider } from './google.js';
 export { formatEventStart, formatEventTime, formatEventWhen } from './when.js';
-export { buildInviteEmailMime, buildTextEmailMime, type ExtraHeaders } from './mime.js';
+export {
+  buildHtmlEmailMime,
+  buildInviteEmailMime,
+  buildTextEmailMime,
+  type ExtraHeaders,
+} from './mime.js';
 
 /**
  * Delivery abstraction. v1 ships three full-detail providers (email/iMIP via
