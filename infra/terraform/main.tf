@@ -44,7 +44,7 @@ resource "cloudflare_queue" "delivery_dlq" {
 #
 # Not managed here on purpose. The Worker sends through the `send_email`
 # binding (apps/api/wrangler.jsonc, binding EMAIL) from ORGANIZER_EMAIL on
-# igt.kylebjordahl.com. Onboarding that domain (Dashboard → Compute → Email
+# igt.fyi. Onboarding a sending domain (Dashboard → Compute → Email
 # Service → Email Sending → Onboard Domain) makes Cloudflare write its own SPF,
 # DKIM, DMARC and cf-bounce MX records and lock them against edits, so
 # declaring them here would fight it. See docs/DEPLOYMENT.md § Outbound email.
@@ -58,8 +58,8 @@ resource "cloudflare_queue" "delivery_dlq" {
 # them. Issue #10 can later point the rule at the Worker to read RSVPs instead.
 #
 # igt.fyi only: Email Routing needs exclusive control of a zone's apex MX, and
-# the legacy kylebjordahl.com apex receives iCloud mail, so an organizer still
-# on igt.kylebjordahl.com keeps bouncing replies until it moves here.
+# the legacy kylebjordahl.com apex receives iCloud mail, so replies to invites
+# sent before the move (ORGANIZER noreply@igt.kylebjordahl.com) still bounce.
 #
 # Enabling routing makes Cloudflare write and lock its own MX, SPF and DKIM
 # records on the apex (as Email Sending does on cf-bounce), so they aren't
@@ -79,8 +79,6 @@ resource "cloudflare_email_routing_dns" "igt_fyi" {
 locals {
   # Each environment's ORGANIZER_EMAIL on igt.fyi (apps/api/wrangler.jsonc).
   # Keep in sync: a sender this doesn't name gets its replies rejected.
-  # Production still sends from igt.kylebjordahl.com; its rule is in place for
-  # when it moves (docs/DEPLOYMENT.md § Outbound email).
   organizer_email = {
     staging    = "noreply.staging@igt.fyi"
     production = "noreply@igt.fyi"

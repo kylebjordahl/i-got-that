@@ -871,12 +871,11 @@ catch-all, so mail to any other `igt.fyi` address is rejected.
 - **Changing an organizer address** means changing its entry in
   `local.organizer_email` (`infra/terraform/main.tf`) along with
   `ORGANIZER_EMAIL`, or replies to it are rejected.
-- **The legacy `igt.kylebjordahl.com` sender can't get this.** Email Routing
+- **The legacy `igt.kylebjordahl.com` address can't get this.** Email Routing
   needs exclusive control of a zone's apex MX, and `kylebjordahl.com` receives
-  iCloud mail. Production's replies keep bouncing until production moves to
-  `noreply@igt.fyi` (step 3 above; its rule is already in place), and an
-  invite sent from the old address keeps naming it until it is re-sent from
-  the new one.
+  iCloud mail. So accepting an invite sent before the move to `igt.fyi`
+  (step 3), which names `noreply@igt.kylebjordahl.com` as ORGANIZER, still
+  bounces, and going back to that sender would bring the bounces back.
 - Replies are thrown away unread. Recording RSVPs means pointing the rule at
   the Worker instead (issue #10).
 
