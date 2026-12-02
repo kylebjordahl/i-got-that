@@ -817,6 +817,7 @@ describe('unsubscribing', () => {
           atob(
             mime
               .slice(mime.indexOf('\r\n\r\n', mime.indexOf('Content-Type: text/plain')) + 4)
+              .split('\r\n--')[0]!
               .replace(/\r\n/g, ''),
           ),
           (ch) => ch.charCodeAt(0),
@@ -836,18 +837,52 @@ describe('unsubscribing', () => {
     ).rejects.toThrow(/unsubscribed/);
   });
 
+  it('serves the mail logo publicly as a small cacheable PNG', async () => {
+    const res = await call('/email/logo.png');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('image/png');
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    expect(Array.from(bytes.slice(1, 4))).toEqual([0x50, 0x4e, 0x47]);
+    expect(bytes.length).toBeLessThan(40_000);
+  });
+
   it('an unknown token is refused', async () => {
     expect((await call('/email/unsubscribe/deadbeef', { method: 'POST' })).status).toBe(404);
   });
 });
 
 describe('verification mail wording', () => {
-  /** The decoded body of the last mail the routes sent to `to`. */
-  function lastMailTo(to: string): string {
+  /** One decoded part (`text/plain` or `text/html`) of the last mail the routes sent to `to`. */
+  function lastMailTo(to: string, type: 'text/plain' | 'text/html' = 'text/plain'): string {
     const mail = [...devOutboxLog].reverse().find((m) => m.to === to)!;
-    const b64 = mail.mime.slice(mail.mime.indexOf('\r\n\r\n') + 4).replace(/\r\n/g, '');
+    const at = mail.mime.indexOf(`Content-Type: ${type}`);
+    const part = mail.mime.slice(mail.mime.indexOf('\r\n\r\n', at) + 4).split('\r\n--')[0]!;
+    const b64 = part.replace(/\r\n/g, '');
     return new TextDecoder().decode(Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0)));
   }
+
+  it('also sends a themed HTML part with the confirm button, escaping names', async () => {
+    const fam = await setupFamily('html-mail@example.com');
+    const db = getDb(env.DB);
+    await db
+      .update(familyMembers)
+      .set({ relationName: 'Kyle <b>"&' })
+      .where(eq(familyMembers.id, fam.adminMemberId));
+    const res = await createOutput(fam.admin.token, fam.familyId, fam.adminMemberId, {
+      email: 'html@example.com',
+    });
+    const { devToken } = (await res.json()) as { devToken: string };
+    const html = lastMailTo('html@example.com', 'text/html');
+    expect(html).toContain(`/email-outputs/verify/${devToken}`);
+    expect(html).toContain('>Confirm</a>');
+    // No absolute origin in tests, so no logo (a relative URL can't load in a mail).
+    expect(html).not.toContain('<img');
+    expect(html).toContain('background:#15121b');
+    expect(html).toContain('Kyle &lt;b&gt;&quot;&amp;');
+    expect(html).not.toContain('<b>');
+    // The text part stays complete for text-only clients.
+    expect(lastMailTo('html@example.com')).toContain(`/email-outputs/verify/${devToken}`);
+  });
 
   it("names the sender the way the family knows them, not the account's display name", async () => {
     // Like a Sign in with Apple account behind Hide My Email: the display name

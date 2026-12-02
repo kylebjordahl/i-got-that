@@ -4,7 +4,11 @@ import { magicLinkUrl, OutboxMailer } from '../src/lib/mailer.js';
 
 /** The decoded text/plain body of a captured mail. */
 function body(mime: string): string {
-  const b64 = mime.slice(mime.indexOf('\r\n\r\n') + 4).replace(/\r\n/g, '');
+  const at = mime.indexOf('Content-Type: text/plain');
+  const b64 = mime
+    .slice(mime.indexOf('\r\n\r\n', at) + 4)
+    .split('\r\n--')[0]!
+    .replace(/\r\n/g, '');
   const bin = atob(b64);
   return new TextDecoder().decode(Uint8Array.from(bin, (ch) => ch.charCodeAt(0)));
 }
@@ -28,5 +32,24 @@ describe('magic-link mail', () => {
     expect(body(outbox.sent[0]!.mime)).toContain('https://igt.test/#magic=t1');
     expect(outbox.sent[1]!.mime).toContain('Subject: Add this email to your I Got That account');
     expect(body(outbox.sent[1]!.mime)).toContain('https://igt.test/#link-email=t2');
+  });
+});
+
+describe('magic-link mail logo', () => {
+  it('shows the mark only when given an absolute URL', async () => {
+    const html = async (logoUrl?: string) => {
+      const outbox = new DevOutbox();
+      await new OutboxMailer(outbox, 'https://igt.test/', logoUrl).sendMagicLink({
+        to: 'a@example.com',
+        token: 't',
+      });
+      const m = outbox.sent[0]!.mime;
+      const part = m.slice(m.indexOf('\r\n\r\n', m.indexOf('Content-Type: text/html')) + 4).split('\r\n--')[0]!;
+      return new TextDecoder().decode(Uint8Array.from(atob(part.replace(/\r\n/g, '')), (ch) => ch.charCodeAt(0)));
+    };
+    expect(await html('https://igt.test/api/email/logo.png')).toContain(
+      '<img src="https://igt.test/api/email/logo.png"',
+    );
+    expect(await html()).not.toContain('<img');
   });
 });
