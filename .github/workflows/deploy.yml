@@ -38,9 +38,10 @@ on:
         required: true
       # Zones backing the custom domains (each shared by staging + production
       # — see docs/DEPLOYMENT.md §7/§9), needed by the zone-scoped
-      # rate-limiting rulesets in infra/terraform/main.tf: the legacy
-      # kylebjordahl.com zone and igt.fyi. Required: they're Terraform
-      # variables with no default, so every apply needs them.
+      # rate-limiting rulesets and igt.fyi's Email Routing in
+      # infra/terraform/main.tf: the legacy kylebjordahl.com zone and
+      # igt.fyi. Required: they're Terraform variables with no default, so
+      # every apply needs them.
       CLOUDFLARE_ZONE_ID:
         required: true
       CLOUDFLARE_IGT_FYI_ZONE_ID:
