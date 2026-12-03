@@ -4,6 +4,7 @@ import { createMiddleware } from 'hono/factory';
 import { routePath } from 'hono/route';
 import type { HonoEnv } from '../env.js';
 import { bearerToken, SESSION_COOKIE } from '../lib/session-cookie.js';
+import { versionId } from '../lib/version.js';
 
 export type ClientKind = 'web' | 'native' | 'other';
 
@@ -42,6 +43,8 @@ const MAX_INDEX_LENGTH = 96;
  *   index1  route pattern            blob1  route pattern
  *   blob2   HTTP method              blob3  client kind (web/native/other)
  *   blob4   status class (2xx…5xx)   double1 status   double2 duration ms
+ *   blob5   Worker version id ('unknown' when CF_VERSION_METADATA is unbound)
+ * New columns are only ever appended: the queries depend on positions.
  *
  * The route is the matched *pattern* (`/families/:familyId/feeds`), never the
  * concrete path, so ids stay out of the dataset and cardinality stays bounded.
@@ -62,7 +65,13 @@ export const requestTelemetry = createMiddleware<HonoEnv>(async (c, next) => {
     const route = matched === '/*' || matched === '' ? 'unmatched' : matched;
     dataset.writeDataPoint({
       indexes: [route.slice(0, MAX_INDEX_LENGTH)],
-      blobs: [route, c.req.method, clientKind(c), `${Math.floor(status / 100)}xx`],
+      blobs: [
+        route,
+        c.req.method,
+        clientKind(c),
+        `${Math.floor(status / 100)}xx`,
+        versionId(c.env),
+      ],
       // Workers only advances its clock on I/O, so this is I/O wait, not CPU time.
       doubles: [status, Date.now() - started],
     });

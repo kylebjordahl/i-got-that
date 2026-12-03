@@ -204,4 +204,58 @@ opsRoutes.get('/requests', async (c) => {
   }
 });
 
+/** Default 60, clamped to 5–1440 (24h). */
+function clampMinutes(raw: string | undefined): number {
+  return Math.min(1440, Math.max(5, Math.floor(Number(raw ?? 60)) || 60));
+}
+
+/**
+ * Per Worker version over the last `minutes`: requests, 5xx rate and p95
+ * latency, for comparing a canary against the version it replaces. Same
+ * weighting as `/requests` (`_sample_interval`); version id is blob5.
+ * Points written before the column existed have no blob5 and group as 'unknown'.
+ */
+opsRoutes.get('/versions', async (c) => {
+  const minutes = clampMinutes(c.req.query('minutes'));
+  const cfg = analyticsConfig(c.env);
+  if (!cfg) return c.json({ configured: false, minutes });
+
+  try {
+    const rows = await queryAnalytics<{
+      version: string;
+      n: unknown;
+      e5xx: unknown;
+      p95: unknown;
+    }>(
+      cfg,
+      `SELECT blob5 AS version, SUM(_sample_interval) AS n,
+              sumIf(_sample_interval, blob4 = '5xx') AS e5xx,
+              quantileWeighted(0.95)(double2, _sample_interval) AS p95
+       FROM ${cfg.dataset} WHERE timestamp > NOW() - INTERVAL '${minutes}' MINUTE
+       GROUP BY version ORDER BY n DESC LIMIT 50`,
+    );
+    return c.json({
+      configured: true,
+      minutes,
+      versions: rows.map((r) => {
+        const n = num(r.n);
+        const e5xx = num(r.e5xx);
+        return {
+          version: r.version || 'unknown',
+          n,
+          e5xx,
+          rate5xx: n > 0 ? e5xx / n : 0,
+          p95Ms: Math.round(num(r.p95)),
+        };
+      }),
+    });
+  } catch (err) {
+    console.error('ops versions query failed', err);
+    return c.json(
+      { configured: true, minutes, error: err instanceof Error ? err.message : 'query_failed' },
+      502,
+    );
+  }
+});
+
 opsRoutes.get('/', (c) => c.html(opsDashboardHtml));

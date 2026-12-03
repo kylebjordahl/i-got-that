@@ -251,7 +251,12 @@ status class and latency — to the `ANALYTICS` binding
 (`middleware/telemetry.ts`). Datasets are `igt_ops_staging` / `igt_ops_prod`; they
 are created on the first write, so there is nothing to provision in Terraform.
 Analytics Engine needs Workers Paid and is billed on usage above the plan's
-included allowance; data is kept for 90 days. `/health*` and `/ops*` aren't
+included allowance; data is kept for 90 days. Each point also carries the
+serving Worker version id (blob5, from the `CF_VERSION_METADATA` `version_metadata`
+binding; `unknown` where unbound), and `runFamilyTick` logs the version at its
+start and end. `GET /ops/versions?minutes=N` (default 60, 5–1440) reports requests,
+5xx rate and p95 latency per version id, for judging a canary; like
+`/ops/requests` it returns `configured: false` until the read-side secrets are set. `/health*` and `/ops*` aren't
 recorded, and local dev and tests leave `ANALYTICS` unbound, which makes
 telemetry a no-op.
 

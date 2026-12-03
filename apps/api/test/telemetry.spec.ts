@@ -56,6 +56,26 @@ describe('request telemetry', () => {
     expect(point.doubles![1]).toBeGreaterThanOrEqual(0);
   });
 
+  it('appends the version id as blob5, or "unknown" when unbound', async () => {
+    const ctx = createExecutionContext();
+    const points: Point[] = [];
+    const recorder = { writeDataPoint: (p: Point) => void points.push(p) };
+    await app.fetch(
+      new Request('https://api.test/me'),
+      {
+        ...env,
+        ANALYTICS: recorder as unknown as AnalyticsEngineDataset,
+        CF_VERSION_METADATA: { id: 'v-123', tag: '', timestamp: '' },
+      },
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(only(points).blobs).toHaveLength(5);
+    expect(only(points).blobs![4]).toBe('v-123');
+
+    expect(only((await tracked('/me')).points).blobs![4]).toBe('unknown');
+  });
+
   it('labels requests no route handled as "unmatched"', async () => {
     const { res, points } = await tracked('/no/such/route');
 
