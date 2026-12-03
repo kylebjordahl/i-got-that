@@ -229,20 +229,62 @@ for an unconfigured provider) instead of signing with anything predictable.
 > inherit those, so staging/production are closed by default — keep it that way.
 > See `docs/AUTH.md`.
 
-**OPS_DASHBOARD_PASSWORD**. The cross-tenant `/ops` dashboard (platform-wide
-counts and trends — see `routes/ops.ts`) is gated by a single shared HTTP Basic
-password, not a family session — there's no platform-admin role, so it can't
-reuse `requireAdmin`. `wrangler.jsonc` ships a **dev-only** value in `vars`;
-staging/production must set a real secret:
+**OPS_OPERATOR_USER_IDS**. The cross-tenant `/ops` dashboard (platform-wide
+counts and trends — see `routes/ops.ts`) is opened with a normal app sign-in
+(the `igt_session` cookie, same origin) by users whose `users.id` is listed in
+this **non-secret** var — there's no platform-admin role, so it can't reuse
+`requireAdmin`. It is a comma-separated list per env in `wrangler.jsonc`
+(`vars` under `env.staging` / `env.production`), empty by default: **empty ⇒ no
+human access** (CI's GitHub OIDC bearer still works, see `docs/AUTH.md`). A
+signed-in user who isn't listed gets 403; nobody signed in gets 401 (a browser
+opening `/ops/` gets a short page linking to the app).
 
-```bash
-cd apps/api
-echo "<a strong password>" | pnpm wrangler secret put OPS_DASHBOARD_PASSWORD --env staging
-echo "<a different one>"   | pnpm wrangler secret put OPS_DASHBOARD_PASSWORD --env production
-```
+Owner steps, once per env (the old `OPS_DASHBOARD_PASSWORD` secret is gone):
 
-Unset ⇒ `/ops/*` 401s unconditionally (fails closed) rather than falling back
-to the checked-in dev value.
+1. Sign in to the app in that env with the account you want as operator, then
+   look up its id yourself (you run this; it reads production data):
+
+   ```bash
+   cd apps/api
+   pnpm wrangler d1 execute igt-staging    --env staging    --remote --command "select id, email from users"
+   pnpm wrangler d1 execute igt-production --env production --remote --command "select id, email from users"
+   ```
+
+   (Use the `database_name` from `wrangler.jsonc` if yours differs.)
+2. Put the id(s) in `OPS_OPERATOR_USER_IDS` for that env in `wrangler.jsonc`
+   (`"id1,id2"`) and deploy.
+3. Delete the now-unused secret:
+
+   ```bash
+   pnpm wrangler secret delete OPS_DASHBOARD_PASSWORD --env staging
+   pnpm wrangler secret delete OPS_DASHBOARD_PASSWORD --env production
+   ```
+
+Until step 2 is deployed, `/ops` is reachable only by CI (OIDC).
+
+**`GET /ops/health`** (same auth as the rest of `/ops`) is the machine-readable
+health check for external probes. It always answers HTTP 200 — a failing check
+is data, and the caller decides — with `{ ok, warnings, time, checks }`. Each
+check is `{ ok, severity, value, threshold }`; thresholds are constants at the
+top of `routes/ops.ts`. Top-level `ok` is true when every **critical** check
+passes; `warnings` is true when any **warning** check fails (a large install
+always has a few broken user feeds/targets, so those must not turn the platform
+red).
+
+| check | severity | fails when |
+| --- | --- | --- |
+| `cronTick` | critical | no family has finished a cron tick in 30 min |
+| `staleFamilies` | critical | a family's last tick is older than 45 min, or it never ticked and was created over 45 min ago (up to 20 listed, `count` is the total) |
+| `kek` | critical | the envelope-encryption key is unusable (same rule as `/health`) |
+| `failingFeeds` | warning | non-paused feeds with `consecutiveFailures >= 3`: at least 2 **and** over 25% |
+| `mirrorFailures` | warning | target calendars whose latest mirror pass failed in the last hour: at least 2 **and** over 25% |
+
+Warning checks report `{ count, total, ratio }`. Liveness is
+`families.last_tick_at`, stamped by `runFamilyTick` at the end of every tick that
+wasn't skipped, whether or not a stage failed. One row per family, so the
+queries are bounded by family count, not history. The migration that adds the
+column stamps existing families with the migration time, so they are not all
+stale until the first tick after a deploy.
 
 **Request telemetry (Analytics Engine)**. Staging and production write one
 Workers Analytics Engine data point per API request — route *pattern* (never

@@ -457,11 +457,33 @@ describe('opsAuthMiddleware with OIDC', () => {
     expect(res.status).toBe(200);
   });
 
-  it('rejects an invalid OIDC bearer, and never falls back to the password path', async () => {
-    const res = await callWith('/ops/summary', get(await sign(key, goodClaims({ aud: 'x' }))));
-    expect(res.status).toBe(401);
-    const pwAsBearer = await callWith('/ops/summary', get(env.OPS_DASHBOARD_PASSWORD!));
-    expect(pwAsBearer.status).toBe(401);
+  it('rejects an invalid OIDC bearer, and never falls back to the session path', async () => {
+    const operator = await login('oidc-ops-operator@test.dev');
+    const bad = await callWith('/ops/summary', get(await sign(key, goodClaims({ aud: 'x' }))), {
+      OPS_OPERATOR_USER_IDS: operator.userId,
+    });
+    expect(bad.status).toBe(401);
+    // A JWT-shaped bearer that fails verification is not retried as a session,
+    // even with a valid operator session cookie alongside it.
+    const withCookie = await callWith(
+      '/ops/summary',
+      {
+        headers: {
+          Authorization: `Bearer ${await sign(key, goodClaims({ aud: 'x' }))}`,
+          Cookie: `igt_session=${operator.token}`,
+        },
+      },
+      { OPS_OPERATOR_USER_IDS: operator.userId },
+    );
+    expect(withCookie.status).toBe(401);
+  });
+
+  it('routes a session token to the session path, not OIDC', async () => {
+    // Session tokens are hex, not JWT-shaped: a non-operator's is a 403 from the
+    // session path, never an OIDC pass or an OIDC verification failure.
+    const other = await login('oidc-ops-other@test.dev');
+    const res = await callWith('/ops/summary', get(other.token));
+    expect(res.status).toBe(403);
   });
 
   it('rejects an OIDC bearer when OIDC is not configured', async () => {
@@ -469,12 +491,5 @@ describe('opsAuthMiddleware with OIDC', () => {
       GITHUB_OIDC_ENVIRONMENT: '',
     });
     expect(res.status).toBe(401);
-  });
-
-  it('still accepts the ops password', async () => {
-    const res = await callWith('/ops/summary', {
-      headers: { Authorization: 'Basic ' + btoa('ops:' + env.OPS_DASHBOARD_PASSWORD) },
-    });
-    expect(res.status).toBe(200);
   });
 });
