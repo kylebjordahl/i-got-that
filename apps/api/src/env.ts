@@ -197,6 +197,12 @@ export interface Bindings {
      * `analytics_engine_datasets` entry in `wrangler.jsonc`.
      */
     OPS_ANALYTICS_DATASET?: string;
+    /**
+     * Version metadata binding (`version_metadata` in `wrangler.jsonc`): the id
+     * of the Worker version serving this request. Bound in staging + production
+     * only; unbound locally and in tests, where the version reads as `unknown`.
+     */
+    CF_VERSION_METADATA?: WorkerVersionMetadata;
     /** Cloudflare account id — the SQL API path needs it. Set per env (`wrangler secret put`). */
     CF_ACCOUNT_ID?: string;
     /**

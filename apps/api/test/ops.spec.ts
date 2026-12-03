@@ -22,6 +22,7 @@ describe('ops dashboard auth', () => {
 
   it('gates the analytics endpoint too', async () => {
     expect((await call('/ops/requests')).status).toBe(401);
+    expect((await call('/ops/versions')).status).toBe(401);
   });
 
   it('401s with the wrong password', async () => {
@@ -176,6 +177,20 @@ describe('ops traffic (Analytics Engine)', () => {
     const res = await requests();
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ configured: false, days: 30 });
+  });
+
+  it('reports /ops/versions configured:false when unconfigured, clamping minutes', async () => {
+    const res = await requests('/ops/versions');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ configured: false, minutes: 60 });
+    expect(await (await requests('/ops/versions?minutes=1')).json()).toEqual({
+      configured: false,
+      minutes: 5,
+    });
+    expect(await (await requests('/ops/versions?minutes=99999')).json()).toEqual({
+      configured: false,
+      minutes: 1440,
+    });
   });
 
   it('treats a dataset name that is not a bare identifier as unconfigured', async () => {

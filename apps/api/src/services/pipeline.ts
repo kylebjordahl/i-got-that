@@ -24,6 +24,7 @@ import {
   syncFamilyMirror,
   type SyncResult,
 } from './mirror.js';
+import { versionId } from '../lib/version.js';
 import { type ReadBackResult, readBackFamily } from './readback.js';
 import { type SynthesizeResult, synthesizeFeed } from './synthesis.js';
 import { buildMemberTasks, type TaskGenResult } from './task-gen.js';
@@ -504,8 +505,14 @@ export async function runFamilyTick(
     console.log(`family ${familyId} tick skipped: a previous tick still holds the lease`);
     return { failedStages: [], skipped: true };
   }
+  const version = versionId(env);
+  console.log(`family ${familyId} tick start (version ${version})`);
   try {
-    return await runFamilyStages(env, familyId, now);
+    const result = await runFamilyStages(env, familyId, now);
+    console.log(
+      `family ${familyId} tick end (version ${version}, failedStages: ${result.failedStages.join(',') || 'none'})`,
+    );
+    return result;
   } finally {
     // Releases only the lease this tick took: if it outlived the TTL and a
     // newer tick holds the family now, that one is left alone. A failed release
