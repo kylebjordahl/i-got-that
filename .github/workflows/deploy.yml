@@ -750,6 +750,22 @@ jobs:
           echo "### Rolled back" >> "$GITHUB_STEP_SUMMARY"
           echo "Production is back on \`${OLD}\` at 100%. Migrations are not rolled back (expand/contract)." >> "$GITHUB_STEP_SUMMARY"
 
+  # The store uploads wait on this instead of `deploy`, so a release that the
+  # ramp rolls back never ships a store build. Staging: the backend deploy
+  # succeeded (unchanged behaviour; the ramp jobs are skipped). Production:
+  # the ramp reached 100% AND the final smoke passed. `always()` so it
+  # evaluates when the ramp jobs are skipped (staging); a failed, skipped or
+  # cancelled production ramp leaves it skipped, which skips the uploads.
+  backend-live:
+    name: Backend live
+    needs: [deploy, smoke-final]
+    if: >-
+      ${{ always() && needs.deploy.result == 'success'
+      && (inputs.environment == 'staging' || needs.smoke-final.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Backend is live (${{ inputs.environment }}); store uploads may proceed."
+
   # Building/signing/uploading in `testflight` below is the expensive part of
   # deploying to TestFlight (and the reason that job needs macOS runners), so
   # decide whether it's needed on a cheap ubuntu runner first. Nx-affected is
@@ -960,7 +976,7 @@ jobs:
   # out to xcrun altool, which only exists on the Apple toolchain.
   testflight-upload:
     name: TestFlight → ${{ inputs.environment }}
-    needs: [testflight-build, deploy]
+    needs: [testflight-build, backend-live]
     runs-on: macos-latest
     # Separate per-stage Environment from `deploy`'s "-backend" one — see the
     # comment on that job. Also what check-mobile-changed's "last successful
@@ -1161,7 +1177,7 @@ jobs:
   # play-build) so that gate doesn't hold up the build itself.
   play-upload:
     name: Play → ${{ inputs.environment }}
-    needs: [play-build, deploy, version]
+    needs: [play-build, backend-live, version]
     # Staging only: an Android failure must not fail the reusable workflow,
     # or deploy-staging.yml's `draft-release` (which `needs: staging`) is
     # skipped. The failed job still shows red in the run. Production stays

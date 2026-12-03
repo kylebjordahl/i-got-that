@@ -57,6 +57,9 @@ Routing / KV later). Keep binding names in sync between the two.
      **Zone · DNS · Edit** (DNSSEC) and **Zone · Bot Management · Edit** on
      `igt.fyi` (AI crawler controls — see §13). **New with the zone hardening:
      the staging `terraform apply` fails until these are granted.**
+   - **Zone · Transform Rules · Edit** on `igt.fyi` (the version-affinity
+     request-header rule for the production canary ramp, see "Production
+     canary ramp"). **The staging `terraform apply` fails until it is granted.**
    Scope it to your account (and the specific zone, if using a custom domain).
 
 ### 2. GitHub repository secrets
@@ -1103,6 +1106,7 @@ gate-50        compare again
 ramp-100       new@100%   (+ `wrangler triggers deploy`)
 smoke-final    Playwright suite, no override: what users get
 post-deploy-check   prod-check.yml (suite + issue open/close)
+backend-live   gates TestFlight/Play uploads: 100% reached and final smoke green
 rollback       if any job above failed or the run was cancelled: old@100%
 ```
 
@@ -1156,17 +1160,43 @@ does. `ramp-100` runs `wrangler triggers deploy` for routes and crons (it warns
 rather than fails); a change to queue-consumer settings (`max_batch_size` etc.)
 needs a one-off `cd apps/api && pnpm wrangler deploy --env production`.
 
+**Version affinity (web client version skew).** Static assets are per Version,
+and Flutter's `main.dart.js` is not content-hashed, so with a random per-request
+split a browser could load `index.html` from one version and its scripts from the
+other. Terraform (`infra/terraform/version_affinity.tf`) therefore adds a
+request-header Transform Rule on the `igt.fyi` zone (phase
+`http_request_late_transform`, which runs before version selection) that sets
+`Cloudflare-Workers-Version-Key` to `ip.src` for `app.igt.fyi`, `www.igt.fyi`
+and `igt.fyi`. Requests with the same key get the same version for a given
+deployment, and a key on the new version stays there as the percentage rises
+([Cloudflare docs](https://developers.cloudflare.com/workers/versions-and-deployments/gradual-deployments/version-affinity/)).
+Notes:
+
+- Like the other `igt.fyi` zone resources it is a **singleton managed only by
+  staging's Terraform state**. A zone has one ruleset per phase, so applying it
+  replaces any hand-made request-header Transform Rules on `igt.fyi` (none today).
+  It needs the token permission **Zone · Transform Rules · Edit** (§1).
+- The key is the client IP (the docs' option for anonymous clients). Clients
+  behind one NAT/VPN share a version, and a client whose IP changes mid-session
+  (mobile network switch, CGNAT) can switch versions and may hit a mixed load
+  during a ramp. It is a mitigation, not a guarantee.
+- Staging is not ramped, so staging hostnames get no key.
+- Requests that carry `Cloudflare-Workers-Version-Overrides` (the smoke and gate
+  jobs pin themselves to the canary) are excluded from the rule, because the docs
+  don't say how an override and a key interact.
+- Not verified: that the Free plan accepts this rule (`terraform apply` will
+  say), and the rule's behaviour under a real split.
+
 **Things to know**
 
-- The `Deploy` concurrency group is held for the whole ramp (2+ hours), so staging
-  deploys queue behind it (only the newest queued run survives).
-- Static assets are per Version. While the split is 10/50% a browser can fetch
-  `index.html` from one version and a script from the other. Flutter's
-  `main.dart.js` is not content-hashed. Watch for this in the smoke/gate results
-  and the canary's 4xx rate; Cloudflare's version affinity is the lever if it bites.
-- The mobile store uploads (`testflight-upload`, `play-upload`) depend on the
-  `deploy` job, so they start when the new version is in the deployment at 0%,
-  not when the ramp finishes.
+- The `Deploy` concurrency group is held for the whole ramp (2+ hours), so
+  **staging deploys queue behind a production ramp**, and only the newest pending
+  run survives (older pending ones are cancelled). Expect staging to lag during a
+  release.
+- The mobile store uploads (`testflight-upload`, `play-upload`) wait for the
+  `backend-live` job: for production that is the 100% step plus the final smoke,
+  so a rolled-back release never ships a store build. For staging it is just the
+  backend deploy, as before.
 - Probe jobs and traffic jobs have no GitHub Environment approval; the
   `production-backend` approval (if you set reviewers) is asked once, at `deploy`.
 
