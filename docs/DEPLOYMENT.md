@@ -244,6 +244,30 @@ echo "<a different one>"   | pnpm wrangler secret put OPS_DASHBOARD_PASSWORD --e
 Unset ⇒ `/ops/*` 401s unconditionally (fails closed) rather than falling back
 to the checked-in dev value.
 
+**`GET /ops/health`** (same auth as the rest of `/ops`) is the machine-readable
+health check for external probes. It always answers HTTP 200 — a failing check
+is data, and the caller decides — with `{ ok, warnings, time, checks }`. Each
+check is `{ ok, severity, value, threshold }`; thresholds are constants at the
+top of `routes/ops.ts`. Top-level `ok` is true when every **critical** check
+passes; `warnings` is true when any **warning** check fails (a large install
+always has a few broken user feeds/targets, so those must not turn the platform
+red).
+
+| check | severity | fails when |
+| --- | --- | --- |
+| `cronTick` | critical | no family has finished a cron tick in 30 min |
+| `staleFamilies` | critical | a family's last tick is older than 45 min, or it never ticked and was created over 45 min ago (up to 20 listed, `count` is the total) |
+| `kek` | critical | the envelope-encryption key is unusable (same rule as `/health`) |
+| `failingFeeds` | warning | non-paused feeds with `consecutiveFailures >= 3`: at least 2 **and** over 25% |
+| `mirrorFailures` | warning | target calendars whose latest mirror pass failed in the last hour: at least 2 **and** over 25% |
+
+Warning checks report `{ count, total, ratio }`. Liveness is
+`families.last_tick_at`, stamped by `runFamilyTick` at the end of every tick that
+wasn't skipped, whether or not a stage failed. One row per family, so the
+queries are bounded by family count, not history. The migration that adds the
+column stamps existing families with the migration time, so they are not all
+stale until the first tick after a deploy.
+
 **Request telemetry (Analytics Engine)**. Staging and production write one
 Workers Analytics Engine data point per API request — route *pattern* (never
 the concrete path, so no ids), method, client kind (`web` / `native` / `other`),
