@@ -106,6 +106,10 @@ export const families = sqliteTable('families', {
   // one skips it. Expires on its own if a tick dies without releasing it.
   // Null ⇒ no tick holds the family. Request paths do NOT take it.
   pipelineLeaseUntil: integer('pipeline_lease_until', { mode: 'timestamp_ms' }),
+  // When the last cron tick for this family finished (stamped by
+  // `runFamilyTick` whether or not a stage failed; a skipped tick doesn't
+  // stamp). Read by `GET /ops/health`. Null ⇒ never ticked.
+  lastTickAt: integer('last_tick_at', { mode: 'timestamp_ms' }),
   createdAt: createdAt(),
 });
 
