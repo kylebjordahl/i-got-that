@@ -229,7 +229,7 @@ opsRoutes.get('/versions', async (c) => {
     }>(
       cfg,
       `SELECT blob5 AS version, SUM(_sample_interval) AS n,
-              SUMIf(_sample_interval, blob4 = '5xx') AS e5xx,
+              sumIf(_sample_interval, blob4 = '5xx') AS e5xx,
               quantileWeighted(0.95)(double2, _sample_interval) AS p95
        FROM ${cfg.dataset} WHERE timestamp > NOW() - INTERVAL '${minutes}' MINUTE
        GROUP BY version ORDER BY n DESC LIMIT 50`,
