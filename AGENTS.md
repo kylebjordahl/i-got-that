@@ -67,6 +67,7 @@ Nx monorepo (TypeScript) + a plain Flutter app (not Nx-managed).
 apps/
   api/        Cloudflare Worker — Hono API, Cron, Queue consumer (+ static web assets in deployed envs)
   mobile/     Flutter app (iOS + Android + web), Riverpod + dio
+  smoke/      Playwright smoke suite for deployed envs (target `smoke`, never `test`; see its README)
 libs/
   domain/     Zod schemas / shared types — the API contract source of truth
   db/         Drizzle schema + D1 migrations
