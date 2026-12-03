@@ -41,6 +41,11 @@ Routing / KV later). Keep binding names in sync between the two.
    - **Zone · Zone WAF · Edit** (edge rate limiting rules — see §9)
    - **Zone · Zone Settings · Edit** + **Zone · Email Routing Rules · Edit** on
      `igt.fyi` (inbound calendar replies — see §12)
+   - **Zone · Zone Settings · Edit** (already listed above; also covers
+     `always_use_https`, `min_tls_version` and HSTS on `igt.fyi` — see §13),
+     **Zone · DNS · Edit** (DNSSEC) and **Zone · Bot Management · Edit** on
+     `igt.fyi` (AI crawler controls — see §13). **New with the zone hardening:
+     the staging `terraform apply` fails until these are granted.**
    Scope it to your account (and the specific zone, if using a custom domain).
 
 ### 2. GitHub repository secrets
@@ -878,6 +883,57 @@ catch-all, so mail to any other `igt.fyi` address is rejected.
   bounces, and going back to that sender would bring the bounces back.
 - Replies are thrown away unread. Recording RSVPs means pointing the rule at
   the Worker instead (issue #10).
+
+### 13. igt.fyi zone hardening (Terraform)
+
+`infra/terraform/zone_hardening.tf` manages zone-wide security settings on
+`igt.fyi`. Like the rate-limit ruleset and Email Routing (§9, §12) these are
+**singletons: only staging's state manages them** (`count = var.environment ==
+"staging" ? 1 : 0`), because both environments share the zone. Production's
+plan never touches them.
+
+**Owner step before the first apply:** add **Zone · Zone Settings · Edit**,
+**Zone · DNS · Edit** and **Zone · Bot Management · Edit** (scoped to `igt.fyi`)
+to the deploy API token (§1). Until then the staging "Terraform apply" step
+fails on these resources.
+
+What is enabled:
+
+- `always_use_https = on`: plain-HTTP requests get a redirect to HTTPS.
+- `min_tls_version = 1.2` (was 1.0). TLS 1.3 stays on. Clients older than TLS
+  1.2 can no longer connect; the iOS/Android apps and current browsers are fine.
+- **HSTS**, staged: `max_age = 86400` (1 day), `include_subdomains = false`,
+  `preload = false`, `nosniff = true`. The short max-age makes a mistake cheap to
+  undo. Plan: after a clean week raise `max_age` to 15552000 (6 months) in
+  `zone_hardening.tf`. `include_subdomains` and especially `preload` are owner
+  decisions: preload is effectively irreversible (browser lists take months to
+  drop a domain), so it stays off.
+- **DNSSEC**: `cloudflare_zone_dnssec.igt_fyi` signs the zone. It is **not
+  active until the DS record is added at the registrar**. Read it from the
+  `igt_fyi_dnssec_ds` Terraform output (or the dashboard: DNS → Settings →
+  DNSSEC) and add it at the registrar; this is manual unless the registrar is
+  Cloudflare. Remove the DS at the registrar before ever disabling DNSSEC, or
+  validating resolvers will fail to resolve the domain.
+- **AI crawler controls** (`cloudflare_bot_management.igt_fyi`):
+  `ai_bots_protection = "block"` and Cloudflare-managed `robots.txt`, matching
+  the `kylebjordahl.com` zone.
+
+Deliberately **not** enabled or managed:
+
+- **Bot Fight Mode** (`fight_mode` is pinned to `false`). It cannot be skipped
+  by WAF rules, so it would block the CI smoke checks and possibly native API
+  clients. (`kylebjordahl.com` has it on, which is why automated checks must not
+  target those legacy hosts.)
+- **Under Attack mode**: an interactive challenge on every request that breaks
+  API clients and automation; reserve it for an active incident, by hand.
+- **0-RTT**: replayable early data on a zone with state-changing `POST` APIs.
+- **`ssl`** stays `full` and is not managed. The app/site hostnames are Worker
+  custom domains, which have no origin to connect to, so `strict` would change
+  nothing for them. Setting it would only matter for a future proxied record that
+  points at a real origin, and then it should be decided with that origin.
+- Settings already at a good value (`tls_1_3`, `browser_check`,
+  `automatic_https_rewrites`, `email_obfuscation`) are left alone. The Free
+  Managed Ruleset and L7 DDoS protection are already deployed by Cloudflare.
 
 ## Day-to-day flow
 
