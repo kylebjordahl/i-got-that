@@ -1,11 +1,14 @@
 import 'package:caretaker_app/api/client.dart';
+import 'package:dio/dio.dart';
 import 'package:caretaker_app/models.dart';
 import 'package:caretaker_app/screens/home_screen.dart';
+import 'package:caretaker_app/screens/task_actions_sheet.dart';
 import 'package:caretaker_app/state/auth.dart';
 import 'package:caretaker_app/state/family.dart';
 import 'package:caretaker_app/theme/app_theme.dart';
 import 'package:caretaker_app/widgets/task_row.dart';
-import 'package:flutter/material.dart';
+import 'package:caretaker_app/widgets/time_fields.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -14,12 +17,47 @@ import 'support/duration_wheel.dart';
 /// Records the `types` passed to convertTask so tests can assert on it
 /// without a real network call.
 class _RecordingApiClient extends ApiClient {
-  _RecordingApiClient() : super(baseUrl: 'http://test');
+  _RecordingApiClient({this.onConvert}) : super(baseUrl: 'http://test');
 
+  final void Function(List<String> types)? onConvert;
   List<String>? lastConvertTypes;
   ({String eventId, int? minutes})? lastTravelTime;
   ({String taskId, List<String>? memberIds, String? memberId})? lastAssign;
   String? lastUnassignedTaskId;
+  final dismissedTaskIds = <String>[];
+  Map<String, Object?>? lastCreatedRule;
+
+  @override
+  Future<void> dismissTask(String familyId, String taskId) async {
+    dismissedTaskIds.add(taskId);
+  }
+
+  @override
+  Future<Map<String, dynamic>> createTaskRule(
+    String familyId,
+    String memberId, {
+    String? linkId,
+    required String scope,
+    required String resultType,
+    String matchField = 'summary',
+    String matchOp = 'regex',
+    String? matchValue,
+    int? position,
+    int? dropoffWindowMin,
+    int? pickupWindowMin,
+  }) async {
+    lastCreatedRule = {
+      'memberId': memberId,
+      'linkId': linkId,
+      'scope': scope,
+      'resultType': resultType,
+      'matchValue': matchValue,
+      'position': position,
+      'dropoffWindowMin': dropoffWindowMin,
+      'pickupWindowMin': pickupWindowMin,
+    };
+    return {};
+  }
 
   @override
   Future<void> assignTask(
@@ -47,6 +85,7 @@ class _RecordingApiClient extends ApiClient {
     List<String> types,
   ) async {
     lastConvertTypes = types;
+    onConvert?.call(types);
   }
 
   @override
@@ -56,6 +95,39 @@ class _RecordingApiClient extends ApiClient {
     int? travelMinutes,
   ) async {
     lastTravelTime = (eventId: eventId, minutes: travelMinutes);
+  }
+
+  ({String eventId, String dayStart, String dayEnd})? lastDayHours;
+  String? lastDayHoursReset;
+
+  /// When set, setBaselineDayHours fails the way the API refuses: a 409 with
+  /// this `error` code.
+  String? dayHoursRefusal;
+
+  @override
+  Future<void> setBaselineDayHours(
+    String familyId,
+    String eventId, {
+    required String dayStart,
+    required String dayEnd,
+  }) async {
+    if (dayHoursRefusal case final code?) {
+      final request = RequestOptions(path: '/day-hours');
+      throw DioException(
+        requestOptions: request,
+        response: Response(
+          requestOptions: request,
+          statusCode: 409,
+          data: {'error': code},
+        ),
+      );
+    }
+    lastDayHours = (eventId: eventId, dayStart: dayStart, dayEnd: dayEnd);
+  }
+
+  @override
+  Future<void> resetBaselineDayHours(String familyId, String eventId) async {
+    lastDayHoursReset = eventId;
   }
 }
 
@@ -188,6 +260,88 @@ void main() {
       });
     },
   );
+
+  testWidgets('the sheet stays open across type switches', (tester) async {
+    final me = _m('dad', 'Dad', caretaker: true, admin: true);
+    TaskItem leg(String id, String type) => TaskItem(
+      id: id,
+      familyMemberId: 'theo',
+      type: type,
+      start: DateTime.now().add(const Duration(hours: 2)),
+      status: 'unowned',
+      createdVia: 'generated',
+      calendarEventId: 'e2',
+    );
+    // What the server holds; converting rewrites it the way POST /convert does
+    // (kept types keep their rows, new types get fresh ids).
+    var live = [leg('t2', 'attendance')];
+    final api = _RecordingApiClient(
+      onConvert: (types) {
+        live = [
+          for (final type in types)
+            live.where((t) => t.type == type).firstOrNull ??
+                leg('new-$type', type),
+        ];
+      },
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          apiClientProvider.overrideWithValue(api),
+          familyProvider.overrideWith((ref) async => 'fam-1'),
+          membersProvider.overrideWith(
+            (ref) async => [me, _m('theo', 'Theo', child: true)],
+          ),
+          currentMemberProvider.overrideWith((ref) async => me),
+          unownedTasksProvider.overrideWith((ref) async => live),
+          allTasksProvider.overrideWith((ref) async => live),
+          pendingDecisionsProvider.overrideWith((ref) async => const []),
+          conflictsProvider.overrideWith((ref) async => const []),
+          calendarEventsProvider.overrideWith((ref) async => const []),
+          threadingThresholdProvider.overrideWith((ref) async => 30),
+        ],
+        child: MaterialApp(
+          theme: buildAppTheme(),
+          themeMode: ThemeMode.dark,
+          home: const Scaffold(body: HomeScreen()),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byType(TaskRow));
+    await tester.pumpAndSettle();
+
+    bool isOn(int i) =>
+        tester.widgetList<Switch>(find.byType(Switch)).toList()[i].value;
+
+    // Drop off on: the sheet is still there, and shows it on.
+    await tester.tap(find.byType(Switch).at(0));
+    await tester.pumpAndSettle();
+    expect(find.text('TYPE'), findsOneWidget);
+    expect(isOn(0), isTrue);
+    expect(isOn(1), isTrue);
+
+    // Pick up on too: builds on the first switch rather than starting over.
+    await tester.tap(find.byType(Switch).at(2));
+    await tester.pumpAndSettle();
+    expect(Set<String>.from(api.lastConvertTypes!), {
+      'attendance',
+      'dropoff',
+      'pickup',
+    });
+    expect(find.text('TYPE'), findsOneWidget);
+    expect([isOn(0), isOn(1), isOn(2)], [true, true, true]);
+
+    // Turning off the type the sheet opened on leaves it usable (that task row
+    // was deleted server-side), with the remaining types still on.
+    await tester.tap(find.byType(Switch).at(1));
+    await tester.pumpAndSettle();
+    expect(find.text('TYPE'), findsOneWidget);
+    expect([isOn(0), isOn(1), isOn(2)], [true, false, true]);
+    expect(find.text('Mark as not needed'), findsOneWidget);
+  });
 
   testWidgets(
     'tapping one leg of a multi-task event notes the toggle covers the whole event',
@@ -445,4 +599,347 @@ void main() {
       expect(api.lastAssign?.memberIds, ['dad', 'mom']);
     },
   );
+
+  group("a school day's hours can be changed for that day alone", () {
+    // Theo's school day, with its pickup: what Home lists and the sheet opens.
+    final start = DateTime.now().add(const Duration(hours: 1));
+    final pickup = TaskItem(
+      id: 't-pickup',
+      familyMemberId: 'theo',
+      type: 'pickup',
+      start: start.add(const Duration(hours: 6)),
+      status: 'owned',
+      ownerMemberIds: const ['dad'],
+      createdVia: 'generated',
+      calendarEventId: 'bl-tue',
+    );
+    CalendarEventItem schoolDay({required bool adjusted}) => CalendarEventItem(
+      id: 'bl-tue',
+      familyMemberId: 'theo',
+      provenance: 'synthesized',
+      start: start,
+      end: start.add(const Duration(hours: 6)),
+      allDay: false,
+      summary: 'Lincoln Elementary',
+      linkId: 'link-1',
+      baselineDay: BaselineDay(
+        date: '2026-11-03',
+        dayStart: '08:30',
+        dayEnd: adjusted ? '13:00' : '15:00',
+        adjusted: adjusted,
+      ),
+    );
+
+    /// Opens the pickup's sheet from its Home row — or, with [direct], straight
+    /// off a button, for someone Home lists no tasks to.
+    var conflictLoads = 0;
+
+    Future<_RecordingApiClient> openSheet(
+      WidgetTester tester, {
+      required Member me,
+      bool adjusted = false,
+      bool direct = false,
+      String? refusal,
+    }) async {
+      final api = _RecordingApiClient()..dayHoursRefusal = refusal;
+      conflictLoads = 0;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            apiClientProvider.overrideWithValue(api),
+            familyProvider.overrideWith((ref) async => 'fam-1'),
+            membersProvider.overrideWith(
+              (ref) async => [
+                _m('dad', 'Dad', caretaker: true, admin: true),
+                _m('theo', 'Theo', child: true),
+              ],
+            ),
+            currentMemberProvider.overrideWith((ref) async => me),
+            unownedTasksProvider.overrideWith((ref) async => const []),
+            allTasksProvider.overrideWith((ref) async => [pickup]),
+            pendingDecisionsProvider.overrideWith((ref) async => const []),
+            conflictsProvider.overrideWith((ref) async {
+              conflictLoads++;
+              return const <Conflict>[];
+            }),
+            calendarEventsProvider.overrideWith(
+              (ref) async => [schoolDay(adjusted: adjusted)],
+            ),
+            threadingThresholdProvider.overrideWith((ref) async => 30),
+          ],
+          child: MaterialApp(
+            theme: buildAppTheme(),
+            themeMode: ThemeMode.dark,
+            home: Scaffold(
+              body: direct
+                  ? Consumer(
+                      builder: (context, ref, _) => TextButton(
+                        onPressed: () => showTaskActions(
+                          context,
+                          ref,
+                          pickup,
+                          sourceEvent: schoolDay(adjusted: adjusted),
+                        ),
+                        child: const Text('open'),
+                      ),
+                    )
+                  : const HomeScreen(),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(direct ? find.text('open') : find.byType(TaskRow));
+      await tester.pumpAndSettle();
+      return api;
+    }
+
+    /// Opens the "Ends" field's (Material) picker and types a time into it.
+    Future<void> pickEnd(
+      WidgetTester tester, {
+      required String hour,
+      required String minute,
+      required String period,
+    }) async {
+      await tester.ensureVisible(find.byType(ClockTimePickerField).last);
+      await tester.tap(find.byType(ClockTimePickerField).last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.keyboard_outlined));
+      await tester.pumpAndSettle();
+      final fields = find.descendant(
+        of: find.byType(Dialog),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(fields.at(0), hour);
+      await tester.enterText(fields.at(1), minute);
+      await tester.tap(find.text(period));
+      await tester.tap(find.text('OK'));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('picking an earlier end sets the day, keeping its start', (
+      tester,
+    ) async {
+      final api = await openSheet(
+        tester,
+        me: _m('dad', 'Dad', caretaker: true, admin: true),
+      );
+
+      expect(find.text('THIS DAY’S HOURS'), findsOneWidget);
+      // The day's own hours, as the school keeps them.
+      expect(find.text('8:30 AM'), findsOneWidget);
+      expect(find.text('3:00 PM'), findsOneWidget);
+      expect(find.text('Back to the usual hours'), findsNothing);
+
+      final loadsBefore = conflictLoads;
+      await pickEnd(tester, hour: '1', minute: '00', period: 'PM');
+      expect(api.lastDayHours, (
+        eventId: 'bl-tue',
+        dayStart: '08:30',
+        dayEnd: '13:00',
+      ));
+      // The sheet closes once it's sent.
+      expect(find.text('THIS DAY’S HOURS'), findsNothing);
+      expect(find.text('Hours changed for this day'), findsOneWidget);
+      // Moving the day can start or clear a conflict, so those are re-read.
+      expect(conflictLoads, greaterThan(loadsBefore));
+    });
+
+    testWidgets('a refusal says what it means, not the raw error', (
+      tester,
+    ) async {
+      await openSheet(
+        tester,
+        me: _m('dad', 'Dad', caretaker: true, admin: true),
+        refusal: 'day_in_past',
+      );
+      await pickEnd(tester, hour: '1', minute: '00', period: 'PM');
+      expect(find.text('That day is already over.'), findsOneWidget);
+    });
+
+    testWidgets('an end before the start is refused before it is sent', (
+      tester,
+    ) async {
+      final api = await openSheet(
+        tester,
+        me: _m('dad', 'Dad', caretaker: true, admin: true),
+      );
+      await pickEnd(tester, hour: '7', minute: '00', period: 'AM');
+      expect(api.lastDayHours, isNull);
+      expect(find.text('The day has to end after it starts.'), findsOneWidget);
+    });
+
+    testWidgets('an adjusted day can go back to its usual hours', (
+      tester,
+    ) async {
+      final api = await openSheet(
+        tester,
+        me: _m('dad', 'Dad', caretaker: true, admin: true),
+        adjusted: true,
+      );
+      expect(find.text('1:00 PM'), findsOneWidget);
+      await tester.ensureVisible(find.text('Back to the usual hours'));
+      await tester.tap(find.text('Back to the usual hours'));
+      await tester.pumpAndSettle();
+      expect(api.lastDayHoursReset, 'bl-tue');
+    });
+
+    testWidgets("a dependent can't change their own school day", (
+      tester,
+    ) async {
+      await openSheet(
+        tester,
+        me: _m('theo', 'Theo', child: true),
+        direct: true,
+      );
+      // The sheet is open — just without the hours.
+      expect(find.text('Mark as not needed'), findsOneWidget);
+      expect(find.text('THIS DAY’S HOURS'), findsNothing);
+    });
+  });
+
+  group('marking a whole event not needed offers a "No tasks" rule', () {
+    final me = _m('dad', 'Dad', caretaker: true, admin: true);
+    final event = CalendarEventItem(
+      id: 'e9',
+      familyMemberId: 'theo',
+      provenance: 'synthesized',
+      start: DateTime.now().add(const Duration(hours: 2)),
+      end: DateTime.now().add(const Duration(hours: 3)),
+      allDay: false,
+      linkId: 'link-1',
+      summary: 'Soccer (U10) practice',
+    );
+    TaskItem leg(String id, String type, {String status = 'unowned'}) =>
+        TaskItem(
+          id: id,
+          familyMemberId: 'theo',
+          type: type,
+          start: DateTime.now().add(const Duration(hours: 2)),
+          status: status,
+          createdVia: 'generated',
+          calendarEventId: 'e9',
+        );
+
+    Future<void> pump(
+      WidgetTester tester,
+      _RecordingApiClient api,
+      List<TaskItem> tasks, {
+      Member? as,
+    }) async {
+      final viewer = as ?? me;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            apiClientProvider.overrideWithValue(api),
+            familyProvider.overrideWith((ref) async => 'fam-1'),
+            membersProvider.overrideWith(
+              (ref) async => [me, _m('theo', 'Theo', child: true)],
+            ),
+            currentMemberProvider.overrideWith((ref) async => viewer),
+            // A dismissed task comes back dismissed, as it does server-side —
+            // so the row that was tapped is gone by the time the prompt shows.
+            unownedTasksProvider.overrideWith(
+              (ref) async => tasks
+                  .where((t) => !api.dismissedTaskIds.contains(t.id))
+                  .toList(),
+            ),
+            allTasksProvider.overrideWith(
+              (ref) async => [
+                for (final t in tasks)
+                  api.dismissedTaskIds.contains(t.id)
+                      ? leg(t.id, t.type, status: 'dismissed')
+                      : t,
+              ],
+            ),
+            pendingDecisionsProvider.overrideWith((ref) async => const []),
+            conflictsProvider.overrideWith((ref) async => const []),
+            calendarEventsProvider.overrideWith((ref) async => [event]),
+            threadingThresholdProvider.overrideWith((ref) async => 30),
+          ],
+          child: MaterialApp(
+            theme: buildAppTheme(),
+            themeMode: ThemeMode.dark,
+            home: const Scaffold(body: HomeScreen()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> markNotNeeded(WidgetTester tester) async {
+      await tester.tap(find.byType(TaskRow).first);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Mark as not needed'));
+      await tester.tap(find.text('Mark as not needed'));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('yes drafts an exact-title rule in the editor, saved first', (
+      tester,
+    ) async {
+      final api = _RecordingApiClient();
+      await pump(tester, api, [leg('t9', 'attendance')]);
+      await markNotNeeded(tester);
+
+      expect(api.dismissedTaskIds, ['t9']);
+      expect(find.byType(TaskRow), findsNothing);
+      expect(find.text('Make this a rule?'), findsOneWidget);
+      await tester.tap(find.text('Make a rule'));
+      await tester.pumpAndSettle();
+
+      // The editor opens on the draft for refinement; nothing is saved yet.
+      expect(find.text('New task rule'), findsOneWidget);
+      expect(find.text('No tasks'), findsOneWidget);
+      expect(find.text(r'/^Soccer \(U10\) practice$/i'), findsOneWidget);
+      expect(api.lastCreatedRule, isNull);
+
+      await tester.ensureVisible(find.text('Save rule'));
+      await tester.tap(find.text('Save rule'));
+      await tester.pumpAndSettle();
+      expect(api.lastCreatedRule, {
+        'memberId': 'theo',
+        'linkId': 'link-1',
+        'scope': 'this_calendar',
+        'resultType': 'none',
+        'matchValue': r'/^Soccer \(U10\) practice$/i',
+        'position': 0,
+        'dropoffWindowMin': null,
+        'pickupWindowMin': null,
+      });
+    });
+
+    testWidgets('not now leaves it a one-off dismissal', (tester) async {
+      final api = _RecordingApiClient();
+      await pump(tester, api, [leg('t9', 'attendance')]);
+      await markNotNeeded(tester);
+
+      await tester.tap(find.text('Not now'));
+      await tester.pumpAndSettle();
+      expect(find.text('New task rule'), findsNothing);
+      expect(api.lastCreatedRule, isNull);
+    });
+
+    testWidgets('dismissing one leg of the event does not offer a rule', (
+      tester,
+    ) async {
+      final api = _RecordingApiClient();
+      await pump(tester, api, [leg('t9', 'dropoff'), leg('t10', 'pickup')]);
+      await markNotNeeded(tester);
+
+      expect(api.dismissedTaskIds, hasLength(1));
+      expect(find.text('Make this a rule?'), findsNothing);
+    });
+
+    testWidgets('a non-admin is not offered a rule', (tester) async {
+      final api = _RecordingApiClient();
+      await pump(tester, api, [
+        leg('t9', 'attendance'),
+      ], as: _m('dad', 'Dad', caretaker: true));
+      await markNotNeeded(tester);
+
+      expect(api.dismissedTaskIds, ['t9']);
+      expect(find.text('Make this a rule?'), findsNothing);
+    });
+  });
 }

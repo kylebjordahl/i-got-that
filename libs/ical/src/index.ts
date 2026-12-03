@@ -42,10 +42,40 @@ function resolveIcalLocation(
  *  - tsdav            → CalDAV client (iCloud + generic)
  */
 
+/**
+ * Longest description kept per occurrence. Feeds routinely carry whole
+ * newsletters in DESCRIPTION, and the text is stored once per expanded
+ * occurrence; a rule only needs to find a phrase, and the phrases that matter
+ * ("early release", "no school") sit near the top. A longer body is cut here,
+ * at ingest, so everything downstream (the row, the hash, the matcher) sees the
+ * same text.
+ */
+export const MAX_DESCRIPTION_CHARS = 2000;
+
+/**
+ * Normalize a source's free-text body for storage: blank means none, and a long
+ * body is cut to `MAX_DESCRIPTION_CHARS`. (ical.js has already unescaped
+ * `\n`, `\,` and friends by the time an ICS value gets here.)
+ */
+export function normalizeDescription(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (text.length === 0) return null;
+  return text.length > MAX_DESCRIPTION_CHARS ? text.slice(0, MAX_DESCRIPTION_CHARS) : text;
+}
+
 export interface Occurrence {
   /** Stable iCalendar UID of the source VEVENT. */
   uid: string;
-  /** ISO string of the occurrence start for recurring events, else null. */
+  /**
+   * ISO string of the instance's ORIGINAL start (RFC 5545 RECURRENCE-ID) for
+   * recurring events, else null. It names which slot of the series this is, so
+   * it must NOT follow the instance when it's rescheduled: `start` moves with
+   * the reschedule, `recurrenceId` doesn't. Everything downstream hangs off
+   * `(feed, uid, recurrenceId)` — the `ev:` calendar event, its tasks, claims
+   * and mirror — so a key that tracked the moved start would turn "move one
+   * practice" into delete + add.
+   */
   recurrenceId: string | null;
   start: Date;
   end: Date | null;
@@ -59,6 +89,15 @@ export interface Occurrence {
    * the tasks they generate) drive travel time on the way back out.
    */
   locationGeo: GeoLocation | null;
+  /**
+   * The source event's free-text body (VEVENT `DESCRIPTION`, Google
+   * `description`), unescaped and truncated to `MAX_DESCRIPTION_CHARS`. It is
+   * carried for RULE MATCHING only (a `description` / `any_text` link or task
+   * rule): it is stored on `source_events` but deliberately does not flow onto
+   * the synthesized calendar events, so it never reaches a member's mirror
+   * calendar or an email invite. Null when the source gave none.
+   */
+  description: string | null;
   /**
    * True for `VALUE=DATE` (all-day) events, which carry no time. Their `start`/
    * `end` are anchored to UTC midnight of the calendar date (see
@@ -196,6 +235,23 @@ function occurrenceInWindow(
   return end != null && end > windowStart;
 }
 
+/**
+ * Parse an ICS document into its root VCALENDAR component. `ICAL.parse` is the
+ * most CPU-heavy step of an ingest, so parse once here and hand the component to
+ * `parseAndExpand` / `extractTimezone` / `extractCalendarName`. Throws on a
+ * document ical.js can't parse (the extractors below swallow that; this doesn't).
+ */
+export function parseCalendar(icsText: string): ICAL.Component {
+  return new ICAL.Component(ICAL.parse(icsText));
+}
+
+/** An ICS document: raw text, or the root component `parseCalendar` returned for it. */
+export type IcsSource = string | ICAL.Component;
+
+function asRoot(source: IcsSource): ICAL.Component {
+  return typeof source === 'string' ? parseCalendar(source) : source;
+}
+
 export interface ExpandOptions {
   /** Inclusive lower bound (default: now). */
   windowStart?: Date;
@@ -205,9 +261,10 @@ export interface ExpandOptions {
   maxPerEvent?: number;
   /**
    * IANA zone to interpret "floating" timed values in (no TZID, no trailing
-   * `Z` — RFC 5545 leaves these ambiguous). Typically the feed's own
-   * previously-detected `extractTimezone` result; without it, floating times
-   * fall back to the host runtime's timezone (see `icalTimeToDate`).
+   * `Z` — RFC 5545 leaves these ambiguous). Typically the document's own
+   * `extractTimezone` result, else the feed's previously-stored one; without
+   * it, floating times fall back to the host runtime's timezone (see
+   * `icalTimeToDate`).
    */
   defaultTimezone?: string;
 }
@@ -227,16 +284,20 @@ const DAY = 24 * 60 * 60 * 1000;
  * override) and, since every override falls through to `recurrenceId: null`,
  * collapse two or more overrides of the same series onto the same
  * (uid, recurrenceId) key.
+ *
+ * Takes the document as text, or as the root already parsed by `parseCalendar`
+ * so a caller that also needs `extractTimezone`/`extractCalendarName` parses
+ * once instead of once per helper.
  */
 export function parseAndExpand(
-  icsText: string,
+  source: IcsSource,
   opts: ExpandOptions = {},
 ): Occurrence[] {
   const windowStart = opts.windowStart ?? new Date();
   const windowEnd = opts.windowEnd ?? new Date(Date.now() + 90 * DAY);
   const maxPerEvent = opts.maxPerEvent ?? 750;
 
-  const root = new ICAL.Component(ICAL.parse(icsText));
+  const root = asRoot(source);
   const vevents = root.getAllSubcomponents('vevent');
   const out: Occurrence[] = [];
 
@@ -271,6 +332,7 @@ export function parseAndExpand(
       summary: event.summary ?? null,
       location: event.location ?? null,
       locationGeo: occurrenceGeo(ve),
+      description: normalizeDescription(event.description),
       allDay: event.startDate.isDate,
     });
   }
@@ -299,7 +361,13 @@ export function parseAndExpand(
 
       out.push({
         uid: event.uid,
-        recurrenceId: start.toISOString(),
+        // Key on the series slot (`next`, surfaced as `details.recurrenceId`),
+        // not `start`: when a RECURRENCE-ID override moved this instance,
+        // `start` is the new time but the slot is still the original — and it's
+        // the same key the orphan-override path below derives from the
+        // override's own RECURRENCE-ID, so a document with or without its
+        // master agrees.
+        recurrenceId: icalTimeToDate(details.recurrenceId, opts.defaultTimezone).toISOString(),
         start,
         end,
         summary: details.item.summary ?? null,
@@ -307,6 +375,7 @@ export function parseAndExpand(
         // `details.item` is the master, or the RECURRENCE-ID override when one
         // covers this date — either way, that occurrence's own VEVENT.
         locationGeo: occurrenceGeo(details.item.component),
+        description: normalizeDescription(details.item.description),
         allDay: details.startDate.isDate,
       });
     }
@@ -314,7 +383,8 @@ export function parseAndExpand(
 
   // Overrides whose master didn't appear in this document (e.g. a CalDAV
   // time-range REPORT that returned the exception object but not the master)
-  // still get a stable key from their own RECURRENCE-ID.
+  // still get a stable key from their own RECURRENCE-ID — the same original
+  // start the master path above keys the overridden instance by.
   for (const exVeList of overridesByUid.values()) {
     for (const ve of exVeList) {
       const event = new ICAL.Event(ve);
@@ -330,6 +400,7 @@ export function parseAndExpand(
         summary: event.summary ?? null,
         location: event.location ?? null,
         locationGeo: occurrenceGeo(ve),
+        description: normalizeDescription(event.description),
         allDay: event.startDate.isDate,
       });
     }
@@ -345,9 +416,9 @@ export function parseAndExpand(
  * return per-object VCALENDARs that carry one instead). Used to interpret
  * configured baseline wall-times for exception feeds. Null if absent/unparseable.
  */
-export function extractTimezone(icsText: string): string | null {
+export function extractTimezone(source: IcsSource): string | null {
   try {
-    const root = new ICAL.Component(ICAL.parse(icsText));
+    const root = asRoot(source);
     const tz = root.getFirstPropertyValue('x-wr-timezone');
     if (typeof tz === 'string' && tz.length > 0) return tz;
     const vtimezone = root.getFirstSubcomponent('vtimezone');
@@ -363,9 +434,9 @@ export function extractTimezone(icsText: string): string | null {
  * it). Used to backfill an ICS feed's title when the user didn't supply one.
  * Null if absent/unparseable.
  */
-export function extractCalendarName(icsText: string): string | null {
+export function extractCalendarName(source: IcsSource): string | null {
   try {
-    const root = new ICAL.Component(ICAL.parse(icsText));
+    const root = asRoot(source);
     const name = root.getFirstPropertyValue('x-wr-calname');
     return typeof name === 'string' && name.trim().length > 0 ? name.trim() : null;
   } catch {
@@ -390,6 +461,10 @@ export function hashOccurrence(o: Occurrence): string {
     // as a change, or synthesis never carries the geocode down to the events.
     geoKey(o.locationGeo),
     o.allDay ? 'AD' : '',
+    // A description-only edit has to count as a change: rules match on it, so
+    // synthesis must re-run (and the ingest upsert's `content_hash <>` guard
+    // must let the new text through).
+    o.description ?? '',
   ].join(' ');
   let h = 5381;
   for (let i = 0; i < parts.length; i++) {
@@ -509,6 +584,99 @@ export function buildCancelICalendar(input: InviteEventInput): string {
   return buildICalendar(input, ICalCalendarMethod.CANCEL, ICalEventStatus.CANCELLED);
 }
 
+/** `tz`'s UTC offset at `instant`, in minutes; null for an unknown zone. */
+function offsetMinutes(instant: Date, tz: string): number | null {
+  try {
+    const p: Record<string, number> = {};
+    for (const part of new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      hourCycle: 'h23',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    }).formatToParts(instant)) {
+      if (part.type !== 'literal') p[part.type] = Number(part.value);
+    }
+    // Pure UTC arithmetic: no host-local Date, so the host's own zone can't skew it.
+    const wall = Date.UTC(p.year!, p.month! - 1, p.day!, p.hour!, p.minute!, p.second!);
+    return Math.round((wall - Math.floor(instant.getTime() / 1000) * 1000) / 60000);
+  } catch {
+    return null;
+  }
+}
+
+/** "+0530" / "-0700": an iCalendar UTC-OFFSET. */
+function formatOffset(minutes: number): string {
+  const abs = Math.abs(minutes);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${minutes < 0 ? '-' : '+'}${pad(Math.floor(abs / 60))}${pad(abs % 60)}`;
+}
+
+/** Whether `tz` observes daylight time at `instant` (offset above its winter/summer minimum). */
+function inDaylightTime(instant: Date, tz: string, offset: number): boolean {
+  const year = instant.getUTCFullYear();
+  const jan = offsetMinutes(new Date(Date.UTC(year, 0, 1)), tz) ?? offset;
+  const jul = offsetMinutes(new Date(Date.UTC(year, 6, 1)), tz) ?? offset;
+  return jan !== jul && offset === Math.max(jan, jul);
+}
+
+function zoneAbbreviation(instant: Date, tz: string): string {
+  return (
+    new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'short' })
+      .formatToParts(instant)
+      .find((p) => p.type === 'timeZoneName')?.value ?? tz
+  );
+}
+
+/** "20261101T010000" — `instant` shifted by `offset` minutes, as a local DATE-TIME. */
+function localDateTime(instant: Date, offset: number): string {
+  return new Date(instant.getTime() + offset * 60000)
+    .toISOString()
+    .replace(/[-:]/g, '')
+    .slice(0, 15);
+}
+
+/**
+ * A VTIMEZONE defining `tz` for an event spanning `start`..`end`. A bare TZID
+ * isn't enough for iMIP: Outlook/Exchange ignore a TZID the message doesn't
+ * define and show the time as UTC. The invite is one non-recurring VEVENT, so
+ * only the offset(s) in force over that span are needed — one observance, or
+ * two when a DST change falls inside it — which, unlike a full rule table,
+ * needs no bundled tz database (it can't be read on Workers). Null for an
+ * unknown zone.
+ */
+function vtimezoneFor(tz: string, start: Date, end: Date): string | null {
+  const from = offsetMinutes(start, tz);
+  const to = offsetMinutes(end, tz);
+  if (from == null || to == null) return null;
+  const observance = (at: Date, dtstart: string, offsetFrom: number, offsetTo: number) =>
+    [
+      inDaylightTime(at, tz, offsetTo) ? 'BEGIN:DAYLIGHT' : 'BEGIN:STANDARD',
+      `DTSTART:${dtstart}`,
+      `TZOFFSETFROM:${formatOffset(offsetFrom)}`,
+      `TZOFFSETTO:${formatOffset(offsetTo)}`,
+      `TZNAME:${zoneAbbreviation(at, tz)}`,
+      inDaylightTime(at, tz, offsetTo) ? 'END:DAYLIGHT' : 'END:STANDARD',
+    ].join('\r\n');
+  const parts = [observance(start, '19700101T000000', from, from)];
+  if (to !== from) {
+    // Bisect to the moment the offset changes; the new observance starts at
+    // that moment's wall-clock time under the old offset (RFC 5545 §3.6.5).
+    let lo = start;
+    let hi = end;
+    while (hi.getTime() - lo.getTime() > 1000) {
+      const mid = new Date(Math.floor((lo.getTime() + hi.getTime()) / 2));
+      if (offsetMinutes(mid, tz) === from) lo = mid;
+      else hi = mid;
+    }
+    parts.push(observance(end, localDateTime(hi, from), from, to));
+  }
+  return ['BEGIN:VTIMEZONE', `TZID:${tz}`, ...parts, 'END:VTIMEZONE', ''].join('\r\n');
+}
+
 function buildICalendar(
   input: InviteEventInput,
   method: ICalCalendarMethod,
@@ -543,7 +711,9 @@ function buildICalendar(
     email: input.attendeeEmail,
     rsvp: true,
   });
-  return cal.toString();
+  const ics = cal.toString();
+  const vtimezone = timezone ? vtimezoneFor(timezone, input.start, endInstant) : null;
+  return vtimezone ? ics.replace('BEGIN:VEVENT', () => `${vtimezone}BEGIN:VEVENT`) : ics;
 }
 
 /**
@@ -639,6 +809,37 @@ export interface AccountOccurrences {
   timezone: string | null;
 }
 
+export interface CalDavOccurrences extends AccountOccurrences {
+  /**
+   * UIDs found in objects the server returned but we couldn't parse. An event
+   * we failed to *read* is not an event that was *deleted*, so the caller's
+   * stale sweep must leave rows with these UIDs alone.
+   */
+  failedUids: string[];
+  /**
+   * How many unparseable objects had no UID we could pull out of their raw
+   * text. We can't tell what those objects held, so when this is non-zero the
+   * caller must skip the stale sweep for this fetch entirely.
+   */
+  unidentifiedFailures: number;
+}
+
+/**
+ * Best-effort UID extraction from an iCalendar body that failed to parse: every
+ * `UID` line (parameters allowed), after undoing line folding so a UID wrapped
+ * across lines isn't truncated into one that matches nothing. Deliberately a
+ * regex, not a parser — it only runs on text the parser has just rejected.
+ */
+function extractRawUids(data: string): string[] {
+  const unfolded = data.replace(/\r?\n[ \t]/g, '');
+  const uids = new Set<string>();
+  for (const m of unfolded.matchAll(/^UID(?:;[^:\r\n]*)?:(.+)$/gim)) {
+    const uid = m[1]?.trim();
+    if (uid) uids.add(uid);
+  }
+  return [...uids];
+}
+
 /**
  * Read occurrences from a CalDAV collection via a single time-ranged REPORT
  * (tsdav's standalone `fetchCalendarObjects`, no account discovery — we already
@@ -648,12 +849,18 @@ export interface AccountOccurrences {
  * timezone (needed for exception-feed baselines) is read off whichever fetched
  * object's VCALENDAR carries it first — a time-range REPORT returns per-object
  * VCALENDARs, not one calendar-wide document.
+ *
+ * An object that fails to parse is skipped rather than failing the feed, but
+ * it is *reported* (`failedUids` / `unidentifiedFailures`): its events are
+ * missing from `occurrences` because we couldn't read them, not because the
+ * server dropped them, and a caller that treats absence as deletion has to be
+ * told the difference.
  */
 export async function fetchCalDavOccurrences(
   config: CalDavSourceConfig,
   opts: ExpandOptions = {},
   fetchImpl: typeof fetch = fetch.bind(globalThis),
-): Promise<AccountOccurrences> {
+): Promise<CalDavOccurrences> {
   const windowStart = opts.windowStart ?? new Date();
   const windowEnd = opts.windowEnd ?? new Date(Date.now() + 90 * DAY);
   const authorization = `Basic ${btoa(`${config.username}:${config.password}`)}`;
@@ -664,6 +871,8 @@ export async function fetchCalDavOccurrences(
     fetch: fetchImpl,
   });
   const out: Occurrence[] = [];
+  const failedUids = new Set<string>();
+  let unidentifiedFailures = 0;
   let timezone: string | null = null;
   for (const obj of objects) {
     const data = typeof obj.data === 'string' ? obj.data : '';
@@ -684,10 +893,15 @@ export async function fetchCalDavOccurrences(
         }),
       );
     } catch {
-      // Skip an individual unparseable object rather than failing the feed.
+      // Skip an individual unparseable object rather than failing the feed —
+      // but remember whose it was, so its existing events aren't swept as if
+      // the server had deleted them.
+      const uids = extractRawUids(data);
+      if (uids.length === 0) unidentifiedFailures += 1;
+      for (const uid of uids) failedUids.add(uid);
     }
   }
-  return { occurrences: out, timezone };
+  return { occurrences: out, timezone, failedUids: [...failedUids], unidentifiedFailures };
 }
 
 interface GoogleApiTime {
@@ -700,6 +914,7 @@ interface GoogleApiEvent {
   status?: string;
   summary?: string;
   location?: string;
+  description?: string;
   start?: GoogleApiTime;
   end?: GoogleApiTime;
   recurringEventId?: string;
@@ -726,8 +941,14 @@ function googleEventToOccurrence(ev: GoogleApiEvent): Occurrence | null {
   if (!start) return null;
   const end = googleTimeToDate(ev.end);
   // Recurrence instances (singleEvents=true) share iCalUID; distinguish them by
-  // their original start so (feedId, icalUid, recurrenceId) stays unique.
-  const recurrenceId = ev.recurringEventId ? start.date.toISOString() : null;
+  // their ORIGINAL start (`originalStartTime`, Google's RECURRENCE-ID) so
+  // (feedId, icalUid, recurrenceId) stays unique AND stable when an instance is
+  // rescheduled — `start` is the current time and moves with it. Google sets
+  // `originalStartTime` on every instance; fall back to `start` only if a
+  // response omits it.
+  const recurrenceId = ev.recurringEventId
+    ? (googleTimeToDate(ev.originalStartTime) ?? start).date.toISOString()
+    : null;
   return {
     uid: ev.iCalUID ?? ev.id ?? crypto.randomUUID(),
     recurrenceId,
@@ -737,6 +958,7 @@ function googleEventToOccurrence(ev: GoogleApiEvent): Occurrence | null {
     location: ev.location ?? null,
     // events.list gives `location` as free text only — no coordinates.
     locationGeo: null,
+    description: normalizeDescription(ev.description),
     allDay: start.allDay,
   };
 }
@@ -772,7 +994,7 @@ export async function fetchGoogleOccurrences(
       `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?${params.toString()}`,
       { headers: { Authorization: `Bearer ${accessToken}` } },
     );
-    if (!res.ok) throw new Error(`google events.list failed: ${res.status}`);
+    if (!res.ok) throw await googleApiError('events.list', res);
     const json = (await res.json()) as GoogleEventsResponse;
     if (!timezone && json.timeZone) timezone = json.timeZone;
     for (const ev of json.items ?? []) {
@@ -782,6 +1004,31 @@ export async function fetchGoogleOccurrences(
     pageToken = json.nextPageToken;
   } while (pageToken);
   return { occurrences: out, timezone };
+}
+
+/**
+ * A failed Google Calendar API call, carrying Google's own reason. The bare
+ * status says almost nothing: a 403 is a missing OAuth scope, a disabled API,
+ * a quota or a rate limit, and only the body says which. The message lands in
+ * `feeds.lastErrorMessage`, so it has to be enough to act on.
+ */
+async function googleApiError(call: string, res: Response): Promise<GoogleApiError> {
+  let detail = '';
+  let reason: string | undefined;
+  try {
+    const json = (await res.json()) as {
+      error?: { message?: string; errors?: { reason?: string }[]; details?: { reason?: string }[] };
+    };
+    reason = json.error?.details?.[0]?.reason ?? json.error?.errors?.[0]?.reason;
+    detail = [reason, json.error?.message].filter(Boolean).join(': ');
+  } catch {
+    // Not JSON: the status alone will have to do.
+  }
+  return new GoogleApiError(
+    `google ${call} failed: ${res.status}${detail ? ` ${detail}` : ''}`,
+    res.status,
+    reason,
+  );
 }
 
 interface GoogleFreeBusyInterval {
@@ -835,7 +1082,7 @@ export async function fetchGoogleFreeBusy(
       items: [{ id: calendarId }],
     }),
   });
-  if (!res.ok) throw new Error(`google freebusy failed: ${res.status}`);
+  if (!res.ok) throw await googleApiError('freebusy', res);
   const json = (await res.json()) as GoogleFreeBusyResponse;
   // Google keys the response by the requested id; fall back to the single
   // entry in case it canonicalizes (we only ever query one calendar).
@@ -860,6 +1107,7 @@ export async function fetchGoogleFreeBusy(
       locationGeo: null,
       summary: null,
       location: null,
+      description: null,
       allDay: false,
     });
   }
@@ -872,6 +1120,33 @@ export interface CalendarChoice {
   name: string;
 }
 
+/** A Google API call that failed; `status` is Google's HTTP status. A 401/403
+ *  means the stored grant can't do this (token revoked, or a scope the account
+ *  was connected without) — the person has to reconnect, not retry. */
+export class GoogleApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    /** Google's machine-readable reason, e.g. `ACCESS_TOKEN_SCOPE_INSUFFICIENT`. */
+    readonly reason?: string,
+  ) {
+    super(message);
+  }
+
+  /**
+   * The stored grant itself can't do this — only its owner reconnecting fixes
+   * it. A 401 is a dead/revoked token; a 403 counts only for a missing scope,
+   * not a quota, rate limit or disabled API, which reconnecting wouldn't help.
+   */
+  get needsReauth(): boolean {
+    if (this.status === 401) return true;
+    return (
+      this.status === 403 &&
+      (this.reason === 'ACCESS_TOKEN_SCOPE_INSUFFICIENT' || this.reason === 'insufficientPermissions')
+    );
+  }
+}
+
 /** List the calendars in a Google account (for the input/output feed picker). */
 export async function fetchGoogleCalendars(
   accessToken: string,
@@ -881,7 +1156,7 @@ export async function fetchGoogleCalendars(
     'https://www.googleapis.com/calendar/v3/users/me/calendarList',
     { headers: { Authorization: `Bearer ${accessToken}` } },
   );
-  if (!res.ok) throw new Error(`google calendarList failed: ${res.status}`);
+  if (!res.ok) throw await googleApiError('calendarList', res);
   const json = (await res.json()) as {
     items?: { id?: string; summary?: string; summaryOverride?: string }[];
   };

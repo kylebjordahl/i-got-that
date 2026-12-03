@@ -43,11 +43,18 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          # Pinned, with .fvmrc: bump all of them together (AGENTS.md).
+          flutter-version: 3.50.0
           # Cache the Flutter SDK between runs (the download is the slow part).
           cache: true
       # Fills in the gitignored ephemeral parts of the committed platform
       # runners (ios/, android/, web/); the committed flavor config survives.
-      - run: flutter create . --platforms=ios,android,web --project-name caretaker_app
+      # Flutter >= 3.44's `flutter create` also rewrites pubspec.lock (and
+      # .metadata) with an unpinned resolution, so put the committed ones back
+      # and let `pub-get` below enforce the lock (AGENTS.md, #311).
+      - run: |
+          flutter create . --platforms=ios,android,web --project-name caretaker_app
+          git checkout -- pubspec.lock .metadata
         working-directory: apps/mobile
       # Drive Flutter through Nx with the `ci` configuration (plain `flutter`,
       # no fvm), selected abstractly by language tag. `format` runs after
@@ -57,9 +64,10 @@ jobs:
 
   # The only gate that actually exercises Gradle, the manifest merge, the two
   # flavors and every plugin's Android half — `analyze`/`test` above are pure
-  # Dart and would pass with a broken build.gradle.kts. A debug APK is the
-  # cheapest command that does all of that; the release AAB path is exercised
-  # by the deploy workflow. Deliberately NOT behind an Nx-affected check: PR
+  # Dart and would pass with a broken build.gradle.kts. Debug APKs cover that
+  # cheaply; a release app bundle then covers what only release runs (R8,
+  # symbol stripping, bundle packaging), which used to surface only at deploy
+  # time. Deliberately NOT behind an Nx-affected check: PR
   # checks here stay unfiltered so they never report as a stuck "expected"
   # check.
   android:
@@ -77,12 +85,16 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          # Pinned, with .fvmrc: bump all of them together (AGENTS.md).
+          flutter-version: 3.50.0
           cache: true
       - name: Regenerate ephemeral Android project files
         working-directory: apps/mobile
         run: |
           flutter create . --platforms=android --project-name caretaker_app
-          flutter pub get
+          # `create` rewrites the lock unpinned (#311): restore the committed one.
+          git checkout -- pubspec.lock .metadata
+          flutter pub get --enforce-lockfile
       # Both flavors: they differ in applicationId and manifest placeholders,
       # so a merge failure can hit one and not the other.
       - name: Build debug APK (staging)
@@ -91,3 +103,11 @@ jobs:
       - name: Build debug APK (prod)
         working-directory: apps/mobile
         run: flutter build apk --debug --flavor prod
+      # A release build runs tasks a debug build skips (R8, symbol stripping,
+      # bundle packaging, and release lint when it's on). Those only ran at
+      # deploy time, so #308's toolchain bump broke every staging Play build
+      # while this job stayed green. No upload key here: the release build
+      # type falls back to the debug key (android/app/build.gradle.kts).
+      - name: Build release app bundle (staging)
+        working-directory: apps/mobile
+        run: flutter build appbundle --release --flavor staging

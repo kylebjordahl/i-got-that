@@ -1,5 +1,5 @@
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models.dart';
 import '../services/geocoding.dart';
@@ -8,6 +8,7 @@ import '../state/family.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_text.dart';
 import '../util/format.dart';
+import 'absence_notice_settings.dart';
 import '../widgets/app_bottom_nav.dart';
 import '../widgets/location_picker.dart';
 import '../widgets/primitives.dart';
@@ -224,7 +225,8 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
         title: const Text('Unlink feed?'),
         content: Text(
           'Stop synthesizing ${widget.member.relationName}\'s events '
-          'from this feed? Its events, rules, and generated tasks are removed.',
+          'from this feed? Its events, rules, and generated tasks are removed. '
+          "If no one else is linked to it, the feed itself is deleted.",
         ),
         actions: [
           TextButton(
@@ -410,6 +412,11 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
                     ),
                     const SizedBox(height: 16),
                     _BaselineChanges(feed: _feed, link: widget.existingLink),
+                    AbsenceNoticeSettingsCard(
+                      feed: _feed,
+                      link: widget.existingLink,
+                      member: widget.member,
+                    ),
                     const SizedBox(height: 24),
                     _OverridePipeline(
                       feed: _feed,

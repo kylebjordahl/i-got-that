@@ -1,6 +1,6 @@
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_web_auth_2/flutter_web_auth_2.dart';
 import '../env.dart';
@@ -179,6 +179,10 @@ class _ConnectAccountWizardState extends ConsumerState<ConnectAccountWizard> {
       'google_no_refresh_token' =>
         'Google did not grant offline access. Remove I Got That from your '
             'Google account permissions, then try connecting again.',
+      'google_scopes_missing' =>
+        "Google didn't grant all the calendar access I Got That needs. "
+            'Try again and leave every calendar permission ticked on '
+            "Google's consent screen.",
       'google_exchange_failed' =>
         'Google rejected the sign-in. That usually means the code expired — '
             'please try again.',

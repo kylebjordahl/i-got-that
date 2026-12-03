@@ -6,6 +6,7 @@ import {
   type OverrideMatchOp,
   type OverrideOutcome,
   type TaskResultType,
+  type TaskRuleResultType,
   type TaskRuleScope,
   type TaskType,
 } from '@igt/domain';
@@ -80,28 +81,77 @@ export function wallTimeToUtc(
   return new Date(guess - tzOffsetMs(tz, guess));
 }
 
+/** The wall-clock `HH:MM` that `instant` reads in `tz` — `wallTimeToUtc`'s inverse. */
+export function wallTimeOf(instant: Date, tz: string): string {
+  return new Date(instant.getTime() + tzOffsetMs(tz, instant.getTime()))
+    .toISOString()
+    .slice(11, 16);
+}
+
+/**
+ * The calendar date `instant` falls on in `tz`, as this engine's representation
+ * of a local date: that date's UTC midnight. Baseline days, all-day events and
+ * `bl:` keys are all dates in that form, so a TIMED instant has to go through
+ * here before it is compared with one — reading its UTC date (`startOfUtcDay`,
+ * `weekdayBit`) lands on the neighbouring day whenever local time and UTC
+ * straddle midnight (a 6:30pm Pacific event is already tomorrow in UTC). Uses
+ * the offset at `instant` itself, so DST days need no special-casing.
+ */
+export function localDay(instant: Date, tz: string): Date {
+  return startOfUtcDay(new Date(instant.getTime() + tzOffsetMs(tz, instant.getTime())));
+}
+
+/**
+ * The calendar date an event starts on, in the same UTC-midnight form as
+ * `localDay`. An all-day event's `dtstart` already IS its date (UTC midnight),
+ * so it is taken as-is; a timed one is read in `tz`.
+ */
+export function eventLocalDay(e: { dtstart: Date; allDay: boolean }, tz: string): Date {
+  return e.allDay ? startOfUtcDay(e.dtstart) : localDay(e.dtstart, tz);
+}
+
+/** A baseline day's synthKey: `bl:<linkId>:<YYYY-MM-DD>` (the feed-local date). */
+export function baselineKey(linkId: string, date: string): string {
+  return `bl:${linkId}:${date}`;
+}
+
+/**
+ * The link and local date a `bl:` baseline-day key names; null for any other
+ * key (a `cf:` segment cut from a day included). Link ids are UUIDs, so they
+ * hold no colon.
+ */
+export function parseBaselineKey(key: string): { linkId: string; date: string } | null {
+  const m = /^bl:([^:]+):(\d{4}-\d{2}-\d{2})$/.exec(key);
+  return m ? { linkId: m[1]!, date: m[2]! } : null;
+}
+
 /** `YYYY-MM-DD` for a UTC-day key (used in `bl:` synthKeys). */
 export function utcDayString(dayMs: number): string {
   return new Date(dayMs).toISOString().slice(0, 10);
 }
 
 /**
- * Every UTC-day key (midnight ms) an occurrence covers, so a multi-day span
- * (e.g. a week-long closure) affects the baseline on *all* its days, not just
- * the first. All-day `dtend` is exclusive (the midnight after the last covered
- * day); a timed event covers through the day its end instant falls in. A
- * missing or non-positive-length end covers only the start day.
+ * Every local-day key (UTC-midnight ms of the date, see `localDay`) an
+ * occurrence covers in `tz`, so a multi-day span (e.g. a week-long closure)
+ * affects the baseline on *all* its days, not just the first. All-day `dtend`
+ * is exclusive (the midnight after the last covered day) and needs no zone; a
+ * timed event covers every local day from the one it starts on through the one
+ * its last instant falls on. A missing or non-positive-length end covers only
+ * the start day.
  */
-export function coveredUtcDays(e: {
-  dtstart: Date;
-  dtend: Date | null;
-  allDay: boolean;
-}): number[] {
-  const first = startOfUtcDay(e.dtstart).getTime();
+export function coveredLocalDays(
+  e: {
+    dtstart: Date;
+    dtend: Date | null;
+    allDay: boolean;
+  },
+  tz: string,
+): number[] {
+  const first = eventLocalDay(e, tz).getTime();
   if (!e.dtend || e.dtend.getTime() <= e.dtstart.getTime()) return [first];
   const endExclusive = e.allDay
     ? startOfUtcDay(e.dtend).getTime()
-    : startOfUtcDay(new Date(e.dtend.getTime() - 1)).getTime() + DAY_MS;
+    : localDay(new Date(e.dtend.getTime() - 1), tz).getTime() + DAY_MS;
   const days: number[] = [];
   for (let d = first; d < endExclusive; d += DAY_MS) days.push(d);
   return days.length > 0 ? days : [first];
@@ -229,6 +279,20 @@ export interface LinkConfigLike {
    * `dayStart`/`dayEnd` above. Order doesn't matter.
    */
   baselineChanges?: BaselineChangeLike[];
+  /**
+   * One-off hours for single baseline days (exception feeds), at most one per
+   * date. The most specific thing that shapes a day: it beats a `modify_day`
+   * rule and `baselineChanges` on its date. A `cancel_day` still cancels.
+   */
+  dayOverrides?: DayOverrideLike[];
+}
+
+/** One baseline day's hand-set hours (a `link_day_overrides` row). */
+export interface DayOverrideLike {
+  /** The baseline day's local date, `YYYY-MM-DD` (its `bl:` key's date). */
+  date: string;
+  dayStart: string;
+  dayEnd: string;
 }
 
 /** A dated change to a link's baseline hours (a `link_baseline_changes` row). */
@@ -260,7 +324,14 @@ export function baselineHoursOn(
 /** A desired event on the member's unified calendar. */
 export interface EventIntent {
   synthKey: string;
+  /**
+   * The source event this intent *is* (an `ev:`/`fb:` event), which the DB ties
+   * to its lifetime: `calendar_events.source_event_id` is ON DELETE CASCADE, so
+   * the event goes when its source does. Null on a `bl:` baseline day, which
+   * outlives any one feed event — see `synthesizeException`.
+   */
   sourceEventId: string | null;
+  /** The rule that shaped the event (a `bl:` day's `modify_day`, an `add_event`'s match). */
   matchedRuleId: string | null;
   dtstart: Date;
   dtend: Date | null;
@@ -337,7 +408,13 @@ function occurrenceEvent(
     summary: occ.summary,
     location: occ.location,
     locationGeo: occurrenceGeo(link, occ),
-    description: occ.description ?? null,
+    // The source's DESCRIPTION is for RULE MATCHING (`occ.description` is what
+    // `ruleMatches` read above us) and stops here: `calendar_events.description`
+    // is what the mirror writes to a member's calendar and what an email invite
+    // carries, and a feed's body (often a newsletter) shouldn't land there
+    // without its own decision. Task rules get the source text separately
+    // (task-gen looks it up off `sourceEventId`).
+    description: null,
   };
 }
 
@@ -449,9 +526,21 @@ export function synthesizeBusy(
  * + day start/end, or the dated `baselineChanges` in force that day), feed
  * events apply schedule overrides. Per covered day the winning (lowest-position)
  * rule decides: `cancel_day` drops the day's baseline event, `modify_day`
- * patches its hours, `ignore` keeps the baseline. An
+ * patches its hours, `ignore` keeps the baseline. A hand-set `dayOverrides`
+ * entry for the date replaces whichever hours that leaves (but can't bring
+ * back a cancelled day). An
  * occurrence matching NO rule becomes a pending decision — the baseline still
  * stands until a human resolves it.
+ *
+ * A baseline day never carries the winning occurrence's id as its
+ * `sourceEventId`, only the winning rule's id as `matchedRuleId`. The day is the
+ * link's own schedule, not a copy of the exception event: it exists whether or
+ * not the exception does, and `calendar_events.source_event_id` cascades on
+ * delete, so tying the day to the exception would delete it (and orphan the
+ * drop-off/pickup tasks anyone had claimed on it) the moment the feed dropped
+ * that event, only for the next synthesis to re-create it under a new id.
+ * `matchedRuleId` has no such problem — its FK is SET NULL, and the next
+ * synthesis re-stamps it.
  *
  * `add_event` is the one outcome that isn't about the baseline day: the
  * occurrence lands on the calendar as its own event (an `ev:` key, exactly as a
@@ -476,7 +565,6 @@ export function synthesizeException(
 
   interface DayRuling {
     rule: OverrideRuleLike;
-    occ: SourceOccurrence;
   }
   const dayRulings = new Map<number, DayRuling[]>();
   for (const occ of occurrences) {
@@ -489,10 +577,12 @@ export function synthesizeException(
       events.push(occurrenceEvent(link, occ, rule.id));
       continue;
     }
-    for (const day of coveredUtcDays(occ)) {
-      (dayRulings.get(day) ?? dayRulings.set(day, []).get(day)!).push({ rule, occ });
+    for (const day of coveredLocalDays(occ, tz)) {
+      (dayRulings.get(day) ?? dayRulings.set(day, []).get(day)!).push({ rule });
     }
   }
+
+  const dayOverrides = new Map((link.dayOverrides ?? []).map((o) => [o.date, o]));
 
   if (link.weekdayMask != null) {
     const windowStart = startOfUtcDay(window.start);
@@ -515,12 +605,23 @@ export function synthesizeException(
           : null;
       const dayKey = utcDayString(day.getTime());
       const hours = baselineHoursOn(link, dayKey);
-      const dtstart = wallTimeToUtc(day, modify?.dayStart ?? hours.dayStart, 8, tz);
-      const dtend = wallTimeToUtc(day, modify?.dayEnd ?? hours.dayEnd, 15, tz);
+      const override = dayOverrides.get(dayKey);
+      const dtstart = wallTimeToUtc(
+        day,
+        override?.dayStart ?? modify?.dayStart ?? hours.dayStart,
+        8,
+        tz,
+      );
+      const dtend = wallTimeToUtc(
+        day,
+        override?.dayEnd ?? modify?.dayEnd ?? hours.dayEnd,
+        15,
+        tz,
+      );
 
       events.push({
-        synthKey: `bl:${link.id}:${dayKey}`,
-        sourceEventId: winner?.occ.id ?? null,
+        synthKey: baselineKey(link.id, dayKey),
+        sourceEventId: null,
         matchedRuleId: winner?.rule.id ?? null,
         dtstart,
         dtend,
@@ -545,7 +646,7 @@ export interface TaskRuleLike extends MatcherLike {
   scope: TaskRuleScope;
   /** Which source calendar it lives on; null = the member's unified/direct calendar. */
   linkId: string | null;
-  resultType: TaskResultType;
+  resultType: TaskRuleResultType;
   dropoffWindowMin?: number | null;
   pickupWindowMin?: number | null;
 }
@@ -559,7 +660,7 @@ export interface TaskDefault {
 
 /** The resolved task shape for an event (from a rule, or the calendar default). */
 export interface TaskResolution {
-  resultType: TaskResultType;
+  resultType: TaskRuleResultType;
   dropoffWindowMin: number;
   pickupWindowMin: number;
 }
@@ -586,23 +687,30 @@ export function taskRulesForCalendar(
 /**
  * Resolve what an event on a given calendar should generate: the first matching
  * rule in that calendar's applicable subset, else the calendar's default.
+ * `omittedRuleIds` are rules this one event has been excepted from — they're
+ * skipped, so the event falls through as if they didn't match it.
  */
 export function resolveTaskResult(
   occ: OccurrenceLike,
   rules: TaskRuleLike[],
   calendarLinkId: string | null,
   fallback: TaskDefault,
-): TaskResolution {
-  const applicable = taskRulesForCalendar(rules, calendarLinkId);
+  omittedRuleIds?: ReadonlySet<string>,
+): TaskResolution & { ruleId: string | null } {
+  const applicable = taskRulesForCalendar(rules, calendarLinkId).filter(
+    (r) => !omittedRuleIds?.has(r.id),
+  );
   const match = firstMatch(occ, applicable);
   if (match) {
     return {
+      ruleId: match.id,
       resultType: match.resultType,
       dropoffWindowMin: match.dropoffWindowMin ?? fallback.dropoffWindowMin,
       pickupWindowMin: match.pickupWindowMin ?? fallback.pickupWindowMin,
     };
   }
   return {
+    ruleId: null,
     resultType: fallback.resultType,
     dropoffWindowMin: fallback.dropoffWindowMin,
     pickupWindowMin: fallback.pickupWindowMin,
@@ -611,7 +719,7 @@ export function resolveTaskResult(
 
 // --- Stage C: assignment (auto-claim a task's owner) -----------------------
 
-/** Start of the Monday-anchored UTC week containing `d`. */
+/** Start of the Monday-anchored week containing the calendar day `d` (UTC-midnight form). */
 export function startOfUtcWeek(d: Date): Date {
   const day = startOfUtcDay(d);
   return new Date(day.getTime() - weekdayBit(day) * DAY_MS);
@@ -620,9 +728,11 @@ export function startOfUtcWeek(d: Date): Date {
 /**
  * Whether `occ` falls on an "on" week of a cadence anchored to `anchorDate`'s
  * week. cadence 1 ⇒ always; cadence 2 ⇒ every other week starting the anchor's
- * week; etc. Weeks are Monday-anchored in UTC, consistent with `weekdayBit` —
- * so the whole assignment engine reads calendar days the same way synthesis's
- * baseline `weekdayMask` does.
+ * week; etc. Weeks are Monday-anchored, consistent with `weekdayBit`. Both
+ * dates are read as CALENDAR DAYS (their UTC date, the engine's local-date
+ * representation, as synthesis's baseline `weekdayMask` does) — an instant must
+ * go through `localDay` first, as `assignmentRuleMatches` does, or an evening
+ * event near a week boundary lands in the neighbouring week.
  */
 export function weekParityMatches(
   anchorDate: Date | null,
@@ -657,6 +767,19 @@ export interface AssignmentCandidate {
   linkId: string | null;
   type: TaskType;
   dtstart: Date;
+  /** The event is all-day: `dtstart` is already its date (UTC midnight), not an instant. */
+  allDay?: boolean;
+  /**
+   * IANA zone the event's wall clock is in (its feed's, else the member's
+   * calendar's). The weekday mask and cadence week are judged on the local date
+   * `dtstart` falls on in this zone, not its UTC date. Default `'UTC'`.
+   */
+  tz?: string;
+  /**
+   * Rules this task has been omitted from (one-off exceptions): they're
+   * skipped, so the task falls to the next matching rule or stays unclaimed.
+   */
+  omittedRuleIds?: ReadonlySet<string>;
 }
 
 /** A rule matches when every present filter matches and the cadence is "on". */
@@ -667,13 +790,16 @@ export function assignmentRuleMatches(
   if (rule.aboutMemberId && rule.aboutMemberId !== cand.aboutMemberId) return false;
   if (rule.linkId && rule.linkId !== cand.linkId) return false;
   if (rule.taskType && rule.taskType !== cand.type) return false;
-  if (
-    rule.weekdayMask &&
-    (rule.weekdayMask & (1 << weekdayBit(cand.dtstart))) === 0
-  ) {
+  // Weekday and cadence week are about the day the family lives the event on, so
+  // read the event's start in its own zone (see `localDay`).
+  const day = eventLocalDay(
+    { dtstart: cand.dtstart, allDay: cand.allDay ?? false },
+    cand.tz ?? 'UTC',
+  );
+  if (rule.weekdayMask && (rule.weekdayMask & (1 << weekdayBit(day))) === 0) {
     return false;
   }
-  return weekParityMatches(rule.anchorDate, cand.dtstart, rule.cadenceWeeks);
+  return weekParityMatches(rule.anchorDate, day, rule.cadenceWeeks);
 }
 
 /**
@@ -687,6 +813,7 @@ export function resolveTaskOwner(
 ): AssignmentRuleLike | null {
   const sorted = [...rules].sort((a, b) => a.position - b.position);
   for (const rule of sorted) {
+    if (cand.omittedRuleIds?.has(rule.id)) continue;
     if (assignmentRuleMatches(rule, cand)) return rule;
   }
   return null;
@@ -733,7 +860,8 @@ export function transitionWindow(
 /**
  * What claimable tasks an event spawns, given its resolved result type. A
  * `transition` yields a drop-off (padded from the event start) and a pickup
- * (padded from the event end); `attendance` yields one task spanning the event.
+ * (padded from the event end); `attendance` yields one task spanning the event;
+ * `none` (a rule that ignores the event) yields nothing.
  */
 export function generateTaskIntents(
   event: {
@@ -746,6 +874,7 @@ export function generateTaskIntents(
 ): TaskIntent[] {
   const location = event.location ?? null;
   const locationGeo = event.locationGeo ?? null;
+  if (resolution.resultType === 'none') return [];
   if (resolution.resultType === 'attendance') {
     return [
       {

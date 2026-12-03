@@ -9,9 +9,9 @@ locals {
 # Durable infra owned by Terraform. Worker CODE + bindings are deployed by
 # Wrangler (apps/api); keep binding names in sync with apps/api/wrangler.jsonc.
 #
-# Phase 0 provisions the D1 database. Queues, KV (sessions), R2, Email Routing
-# + the inbound Email Worker, and the KEK secret are added as later phases need
-# them (resource schemas should be checked against the pinned provider version
+# Phase 0 provisions the D1 database. Queues, KV (sessions), R2, the inbound
+# Email Worker, and the KEK secret are added as later phases need them
+# (resource schemas should be checked against the pinned provider version
 # before `terraform apply`).
 
 resource "cloudflare_d1_database" "primary" {
@@ -44,10 +44,65 @@ resource "cloudflare_queue" "delivery_dlq" {
 #
 # Not managed here on purpose. The Worker sends through the `send_email`
 # binding (apps/api/wrangler.jsonc, binding EMAIL) from ORGANIZER_EMAIL on
-# igt.kylebjordahl.com. Onboarding that domain (Dashboard → Compute → Email
+# igt.fyi. Onboarding a sending domain (Dashboard → Compute → Email
 # Service → Email Sending → Onboard Domain) makes Cloudflare write its own SPF,
 # DKIM, DMARC and cf-bounce MX records and lock them against edits, so
 # declaring them here would fight it. See docs/DEPLOYMENT.md § Outbound email.
+
+# --- Inbound email: calendar replies to the organizer ---------------------
+#
+# Every invite names ORGANIZER_EMAIL as its ORGANIZER with RSVP requested, so
+# accepting one makes the recipient's calendar mail an iMIP REPLY to that
+# address. With nothing receiving mail there, the reply bounces back to the
+# person who accepted. Email Routing on igt.fyi takes those replies and drops
+# them. Issue #10 can later point the rule at the Worker to read RSVPs instead.
+#
+# igt.fyi only: Email Routing needs exclusive control of a zone's apex MX, and
+# the legacy kylebjordahl.com apex receives iCloud mail, so replies to invites
+# sent before the move (ORGANIZER noreply@igt.kylebjordahl.com) still bounce.
+#
+# Enabling routing makes Cloudflare write and lock its own MX, SPF and DKIM
+# records on the apex (as Email Sending does on cf-bounce), so they aren't
+# declared here. Mail to an igt.fyi address with no rule below is rejected as
+# "address does not exist": there is deliberately no catch-all.
+
+# One switch for the whole zone, which both environments share, so only
+# staging's state manages it (as with rate_limiting_igt_fyi). Staging always
+# deploys before production, so it is on before production's rule is created.
+resource "cloudflare_email_routing_dns" "igt_fyi" {
+  count = var.environment == "staging" ? 1 : 0
+
+  # No `name`: it is only for enabling a subdomain, and the API rejects the
+  # zone's own domain there ("must be a subdomains of igt.fyi"). Left out,
+  # routing is enabled on the apex.
+  zone_id = var.cloudflare_igt_fyi_zone_id
+}
+
+locals {
+  # Each environment's ORGANIZER_EMAIL on igt.fyi (apps/api/wrangler.jsonc).
+  # Keep in sync: a sender this doesn't name gets its replies rejected.
+  organizer_email = {
+    staging    = "noreply.staging@igt.fyi"
+    production = "noreply@igt.fyi"
+  }[var.environment]
+}
+
+resource "cloudflare_email_routing_rule" "organizer_replies" {
+  zone_id = var.cloudflare_igt_fyi_zone_id
+  name    = "Drop calendar replies to ${local.organizer_email}"
+  enabled = true
+
+  matchers = [{
+    type  = "literal"
+    field = "to"
+    value = local.organizer_email
+  }]
+  actions = [{
+    type = "drop"
+  }]
+
+  depends_on = [cloudflare_email_routing_dns.igt_fyi]
+}
 
 # --- Edge rate limiting (issue #142) --------------------------------------
 #
@@ -107,16 +162,8 @@ resource "cloudflare_queue" "delivery_dlq" {
 # the first and 400s ("exceeded maximum number of zone rulesets for phase
 # http_ratelimit", code 20217). Only staging's state manages the resource
 # (it's the one already applied/live); production intentionally skips it.
-resource "cloudflare_ruleset" "rate_limiting" {
-  count = var.environment == "staging" ? 1 : 0
-
-  zone_id     = var.cloudflare_zone_id
-  name        = "${var.name_prefix}-rate-limiting-${local.suffix}"
-  description = "Edge rate limit backstop for auth endpoints (issue #142)."
-  kind        = "zone"
-  phase       = "http_ratelimit"
-
-  rules = [
+locals {
+  auth_rate_limit_rules = [
     {
       description = "Auth endpoints: ~6 requests/min/IP"
       expression  = "(http.request.method eq \"POST\" and starts_with(http.request.uri.path, \"/api/auth/\"))"
@@ -143,4 +190,32 @@ resource "cloudflare_ruleset" "rate_limiting" {
       }
     }
   ]
+}
+
+resource "cloudflare_ruleset" "rate_limiting" {
+  count = var.environment == "staging" ? 1 : 0
+
+  zone_id     = var.cloudflare_zone_id
+  name        = "${var.name_prefix}-rate-limiting-${local.suffix}"
+  description = "Edge rate limit backstop for auth endpoints (issue #142)."
+  kind        = "zone"
+  phase       = "http_ratelimit"
+
+  rules = local.auth_rate_limit_rules
+}
+
+# The same backstop on the igt.fyi zone, which hosts the app + site hostnames
+# (app.igt.fyi, app.staging.igt.fyi, …) since the domain move. The ruleset
+# above stays: the legacy kylebjordahl.com hostnames still serve /api to older
+# app builds. Same singleton reasoning: one zone, both environments' hostnames,
+# so only staging's state manages it.
+resource "cloudflare_ruleset" "rate_limiting_igt_fyi" {
+  count = var.environment == "staging" ? 1 : 0
+
+  zone_id     = var.cloudflare_igt_fyi_zone_id
+  name        = "${var.name_prefix}-rate-limiting-igt-fyi-${local.suffix}"
+  description = "Edge rate limit backstop for auth endpoints (issue #142)."
+  kind        = "zone"
+  phase       = "http_ratelimit"
+  rules       = local.auth_rate_limit_rules
 }

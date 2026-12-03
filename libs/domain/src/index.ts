@@ -63,7 +63,18 @@ export type EventProvenance = z.infer<typeof EventProvenance>;
  * Both share the matcher shape below.
  */
 
-/** Field a matcher inspects. `any_text` = summary/location/description. */
+/**
+ * Field a matcher inspects. `any_text` = summary + location + description.
+ *
+ * `description` is the SOURCE event's free-text body — the ICS `DESCRIPTION` or
+ * Google `description`, unescaped and truncated to 2000 characters
+ * (`MAX_DESCRIPTION_CHARS` in `@igt/ical`) at ingest — so a phrase buried
+ * deeper than that never matches. It is matched but never shown or mirrored: a
+ * feed event's description is not copied onto the member's calendar. An event
+ * whose source gave no description (a baseline day, a busy block, a feed that
+ * omits it) has an empty one, which only a rule that matches the empty string
+ * can hit.
+ */
 export const OverrideMatchField = z.enum([
   'summary',
   'location',
@@ -121,6 +132,14 @@ export type TaskRuleScope = z.infer<typeof TaskRuleScope>;
 /** What tasks an event generates: a `transition` (drop-off + pickup) or `attendance`. */
 export const TaskResultType = z.enum(['transition', 'attendance']);
 export type TaskResultType = z.infer<typeof TaskResultType>;
+
+/**
+ * What a matched task RULE makes an event generate: either task result, or
+ * `none` — the event stays on the calendar (and its mirror) but spawns nothing
+ * to claim. Rules only: a calendar's terminal default is always a real result.
+ */
+export const TaskRuleResultType = z.enum(['transition', 'attendance', 'none']);
+export type TaskRuleResultType = z.infer<typeof TaskRuleResultType>;
 
 /** An unmatched exception-feed event awaiting a human decision — never guessed. */
 export const PendingDecisionStatus = z.enum(['pending', 'resolved', 'dismissed']);
@@ -186,6 +205,7 @@ export const NotificationCategory = z.enum([
   'pending_decisions',
   'unclaimed_tasks',
   'my_tasks',
+  'absence_notices',
 ]);
 export type NotificationCategory = z.infer<typeof NotificationCategory>;
 
@@ -545,6 +565,18 @@ export const UpdateBaselineChangeInput = CreateBaselineChangeInput.partial();
 export type UpdateBaselineChangeInput = z.infer<typeof UpdateBaselineChangeInput>;
 
 /**
+ * One baseline day's hours, for that date only — "Tuesday I'm picking her up at
+ * 1:00" — set from the day's own event (`PUT /calendar-events/:id/day-hours`).
+ * Wall-clock in the feed's timezone, like the link's hours, and they replace
+ * whatever the day would otherwise run (a `modify_day` rule, a dated change).
+ */
+export const SetBaselineDayHoursInput = z.object({
+  dayStart: TimeOfDay,
+  dayEnd: TimeOfDay,
+});
+export type SetBaselineDayHoursInput = z.infer<typeof SetBaselineDayHoursInput>;
+
+/**
  * Reorder one member's feed links by priority — every link id of that member
  * exactly once, in the new order (index 0 = highest priority). Priority breaks
  * ties when feed-derived events overlap on that member's unified calendar: the
@@ -799,7 +831,7 @@ export const CreateTaskRuleInput = z
     matchField: OverrideMatchField.default('summary'),
     matchOp: OverrideMatchOp.default('regex'),
     matchValue: z.string().min(1).optional(),
-    resultType: TaskResultType,
+    resultType: TaskRuleResultType,
     dropoffWindowMin: WindowMinutes.optional(),
     pickupWindowMin: WindowMinutes.optional(),
   })
@@ -812,12 +844,44 @@ export const UpdateTaskRuleInput = z
     matchField: OverrideMatchField.optional(),
     matchOp: OverrideMatchOp.optional(),
     matchValue: z.string().min(1).nullable().optional(),
-    resultType: TaskResultType.optional(),
+    resultType: TaskRuleResultType.optional(),
     dropoffWindowMin: WindowMinutes.nullable().optional(),
     pickupWindowMin: WindowMinutes.nullable().optional(),
   })
   .refine((v) => Object.keys(v).length > 0, { message: 'no fields to update' });
 export type UpdateTaskRuleInput = z.infer<typeof UpdateTaskRuleInput>;
+
+/**
+ * The window a rule's match list covers — by default the past and next 30 days
+ * (`from`/`to` are ISO instants; `to` exclusive). Either bound may be left to
+ * its default; the RESOLVED window is what's capped (`resolveMatchWindow` in
+ * the API), so a request can't ask for a member's whole history with one bound.
+ */
+export const RULE_MATCH_WINDOW_MAX_DAYS = 120;
+export const RuleMatchWindowInput = z.object({
+  from: z.string().datetime({ offset: true }).optional(),
+  to: z.string().datetime({ offset: true }).optional(),
+});
+export type RuleMatchWindowInput = z.infer<typeof RuleMatchWindowInput>;
+
+/**
+ * Dry-run a task rule the editor hasn't saved: which events in the window it
+ * would catch, and which of those it would actually decide. `ruleId` names the
+ * rule being edited (the draft stands in for it, keeping its place and its
+ * omissions); without it the draft is a new rule at `rule.position` (default:
+ * appended, as a create would).
+ */
+export const PreviewTaskRuleInput = z.object({
+  ruleId: Id.optional(),
+  rule: CreateTaskRuleInput,
+  from: z.string().datetime({ offset: true }).optional(),
+  to: z.string().datetime({ offset: true }).optional(),
+});
+export type PreviewTaskRuleInput = z.infer<typeof PreviewTaskRuleInput>;
+
+/** Omit one calendar event from a task rule (a one-off exception). */
+export const TaskRuleExceptionInput = z.object({ calendarEventId: Id });
+export type TaskRuleExceptionInput = z.infer<typeof TaskRuleExceptionInput>;
 
 /** Reorder a member's task rules within one calendar view (visible ids in order). */
 export const ReorderTaskRulesInput = z.object({
@@ -898,6 +962,27 @@ export const UpdateAssignmentRuleInput = z
   .refine((v) => Object.keys(v).length > 0, { message: 'no fields to update' });
 export type UpdateAssignmentRuleInput = z.infer<typeof UpdateAssignmentRuleInput>;
 
+/**
+ * Dry-run an assignment rule the editor hasn't saved: which tasks in the window
+ * its filters match and which of those it would claim. `ruleId` names the rule
+ * being edited (the draft takes its place and keeps its omissions); without it
+ * the draft is a new rule at `rule.position` (default: appended).
+ */
+export const PreviewAssignmentRuleInput = z.object({
+  ruleId: Id.optional(),
+  rule: CreateAssignmentRuleInput,
+  from: z.string().datetime({ offset: true }).optional(),
+  to: z.string().datetime({ offset: true }).optional(),
+});
+export type PreviewAssignmentRuleInput = z.infer<typeof PreviewAssignmentRuleInput>;
+
+/** Omit one event's task of `taskType` from an assignment rule (a one-off). */
+export const AssignmentRuleExceptionInput = z.object({
+  calendarEventId: Id,
+  taskType: TaskType,
+});
+export type AssignmentRuleExceptionInput = z.infer<typeof AssignmentRuleExceptionInput>;
+
 /** Full ordering of a family's assignment rules — every rule id once, new order. */
 export const ReorderAssignmentRulesInput = z.object({
   ruleIds: z.array(Id).min(1),
@@ -969,6 +1054,19 @@ export const GoogleAuthorizeUrlInput = z.object({
 });
 export type GoogleAuthorizeUrlInput = z.infer<typeof GoogleAuthorizeUrlInput>;
 
+/** The user's notification switches beyond the digest schedules. */
+export const UpdateNotificationSettingsInput = z.object({
+  reauthAlerts: z.boolean(),
+});
+export type UpdateNotificationSettingsInput = z.infer<typeof UpdateNotificationSettingsInput>;
+
+/** Renew an existing Google account's grant with a fresh consent code. */
+export const GoogleReconnectInput = z.object({
+  authCode: z.string().min(1),
+  redirectUri: z.string().url(),
+});
+export type GoogleReconnectInput = z.infer<typeof GoogleReconnectInput>;
+
 /**
  * Default alerts for a mirror target: minutes before the event start, at most
  * two. An empty array clears alerts. Capped at 4 weeks (40320 min).
@@ -1037,6 +1135,8 @@ export const DEFAULT_EMAIL_OUTPUT_FILTERS: EmailOutputFilters = {
   sourceLinkIds: null,
 };
 
+const MaskTitle = z.string().trim().min(1).max(120);
+
 /**
  * Add an email invite output to a member. The address receives nothing until
  * someone opens the verification link mailed to it.
@@ -1048,6 +1148,8 @@ export const CreateEmailOutputInput = z.object({
   alertMinutes: AlertMinutes.optional(),
   /** Start invites earlier by the estimated travel time, marked with 🚗. */
   padTravelTime: z.boolean().optional(),
+  /** Replace every invite's title with this and strip all other non-time properties. */
+  maskTitle: MaskTitle.optional(),
 });
 export type CreateEmailOutputInput = z.infer<typeof CreateEmailOutputInput>;
 
@@ -1057,6 +1159,8 @@ export const UpdateEmailOutputInput = z.object({
   filters: EmailOutputFilters.optional(),
   alertMinutes: AlertMinutes.optional(),
   padTravelTime: z.boolean().optional(),
+  /** Null (or blank) turns masking off. */
+  maskTitle: MaskTitle.nullable().optional(),
   active: z.boolean().optional(),
 });
 export type UpdateEmailOutputInput = z.infer<typeof UpdateEmailOutputInput>;
@@ -1156,3 +1260,96 @@ export const UpdateNotificationScheduleInput = z
 export type UpdateNotificationScheduleInput = z.infer<
   typeof UpdateNotificationScheduleInput
 >;
+
+// --- Absence email notices ------------------------------------------------
+
+/**
+ * Placeholders a notice template may use. `{schedule}` is the natural-language
+ * phrase for the whole day ("leaving at 10:00 AM and returning at 11:30 AM",
+ * "arriving at 11:30 AM", "absent all day") and is what the default body uses;
+ * `{leaveTime}` / `{returnTime}` are the raw times for custom wording.
+ */
+export const ABSENCE_NOTICE_PLACEHOLDERS = [
+  'child',
+  'date',
+  'leaveTime',
+  'returnTime',
+  'reason',
+  'parent',
+  'schedule',
+] as const;
+
+export const DEFAULT_ABSENCE_SUBJECT = 'Absence notice for {child} on {date}';
+export const DEFAULT_ABSENCE_BODY = [
+  'Hello,',
+  '',
+  'Please note that {child} will be {schedule} on {date} because of {reason}.',
+  '',
+  'Thank you,',
+  '{parent}',
+].join('\n');
+
+const AbsenceAddress = z
+  .string()
+  .trim()
+  .max(254)
+  .regex(/^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/, 'invalid email address');
+
+const AbsenceAddressList = z
+  .array(AbsenceAddress)
+  .max(10)
+  .transform((l) => [...new Set(l.map((a) => a.toLowerCase()))]);
+
+/**
+ * Per child-to-school-calendar link: who the "Email school" notice goes to and
+ * how it is worded. Nothing is sent by the server; the phone's Mail app does
+ * it. No recipients means the feature is off for that link.
+ */
+export const AbsenceNoticeSettingsInput = z.object({
+  to: AbsenceAddressList.default([]),
+  cc: AbsenceAddressList.default([]),
+  subjectTemplate: z.string().trim().max(200).default(DEFAULT_ABSENCE_SUBJECT),
+  bodyTemplate: z.string().max(4000).default(DEFAULT_ABSENCE_BODY),
+  includeReason: z.boolean().default(false),
+});
+export type AbsenceNoticeSettingsInput = z.infer<typeof AbsenceNoticeSettingsInput>;
+
+/** A notice has gone out for these times (`sent`), changed since (`needs_update`), or never (`outstanding`). */
+export const AbsenceNoticeState = z.enum(['outstanding', 'sent', 'needs_update']);
+export type AbsenceNoticeState = z.infer<typeof AbsenceNoticeState>;
+
+/** Why an event has no notice: not a resolved school-day conflict, or no recipients configured. */
+export const AbsenceNoticeUnavailableReason = z.enum(['not_eligible']);
+export type AbsenceNoticeUnavailableReason = z.infer<
+  typeof AbsenceNoticeUnavailableReason
+>;
+
+export const AbsenceNotice = z.object({
+  familyMemberId: z.string(),
+  linkId: z.string(),
+  /** School date, `YYYY-MM-DD` in the school feed's timezone. */
+  date: z.string(),
+  to: z.array(z.string()),
+  cc: z.array(z.string()),
+  subject: z.string(),
+  body: z.string(),
+  state: AbsenceNoticeState,
+  /** relationName of the member who marked it sent. */
+  sentBy: z.string().nullable(),
+  sentAt: z.coerce.date().nullable(),
+  /** Snapshot of the gaps this composition describes; echo it to `/sent`. */
+  gapStamp: z.string(),
+  /** The child's relationName. */
+  child: z.string(),
+  /** Plain-language times, e.g. "leaving at 10:00 AM and returning at 11:30 AM". */
+  schedule: z.string(),
+  /** An event (the appointment) the notice can be opened from. */
+  eventId: z.string(),
+});
+export type AbsenceNotice = z.infer<typeof AbsenceNotice>;
+
+/** Body of `POST .../absence-notice/sent`. `gapStamp` guards against a stale compose. */
+export const MarkAbsenceNoticeSentInput = z.object({
+  gapStamp: z.string().max(2000).optional(),
+});
+export type MarkAbsenceNoticeSentInput = z.infer<typeof MarkAbsenceNoticeSentInput>;

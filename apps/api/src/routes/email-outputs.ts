@@ -17,6 +17,8 @@ import {
 import { type Context, Hono } from 'hono';
 import type { HonoEnv } from '../env.js';
 import { emailEnabled, emailLinkBase, getOutbox } from '../lib/email.js';
+import { actionPage } from '../lib/action-page.js';
+import { logoPngBytes } from '../lib/logo.js';
 import { requireFamilyMember } from '../middleware/auth.js';
 import {
   consumeVerification,
@@ -61,6 +63,7 @@ function present(row: EmailOutputRow, unsubscribedAt: Date | null = null) {
     filters: row.filters,
     alertMinutes: row.alertMinutes ?? [],
     padTravelTime: row.padTravelTime,
+    maskTitle: row.maskTitle,
     active: row.active,
     verified: row.verifiedAt != null,
     verifiedAt: row.verifiedAt,
@@ -242,6 +245,7 @@ emailOutputRoutes.post('/members/:memberId/email-outputs', async (c) => {
         filters,
         alertMinutes: parsed.data.alertMinutes ?? null,
         padTravelTime: parsed.data.padTravelTime ?? false,
+        maskTitle: parsed.data.maskTitle ?? null,
         verifiedAt: alreadyVerified ? new Date() : null,
       })
       .returning()
@@ -284,7 +288,7 @@ emailOutputRoutes.patch('/members/:memberId/email-outputs/:outputId', async (c) 
       return c.json({ error: 'unknown_source', linkIds: unknown }, 400);
     }
   }
-  const { label, filters, alertMinutes, padTravelTime, active } = parsed.data;
+  const { label, filters, alertMinutes, padTravelTime, maskTitle, active } = parsed.data;
   const row = (
     await db
       .update(emailOutputs)
@@ -293,6 +297,7 @@ emailOutputRoutes.patch('/members/:memberId/email-outputs/:outputId', async (c) 
         ...(filters ? { filters } : {}),
         ...(alertMinutes ? { alertMinutes } : {}),
         ...(padTravelTime !== undefined ? { padTravelTime } : {}),
+        ...(maskTitle !== undefined ? { maskTitle } : {}),
         ...(active !== undefined ? { active } : {}),
       })
       .where(eq(emailOutputs.id, output.id))
@@ -361,9 +366,7 @@ emailOutputRoutes.delete('/members/:memberId/email-outputs/:outputId', async (c)
  */
 export const emailVerifyRoutes = new Hono<HonoEnv>();
 
-function page(title: string, body: string): string {
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${title}</title><style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem;line-height:1.5}button{font:inherit;padding:.6rem 1.2rem;border-radius:.5rem;border:0;background:#2563eb;color:#fff;cursor:pointer}</style></head><body><h1>${title}</h1>${body}</body></html>`;
-}
+const page = actionPage;
 
 const FAILURE: Record<'invalid' | 'expired' | 'gone', string> = {
   invalid: 'This link has already been used or is not valid.',
@@ -375,11 +378,11 @@ emailVerifyRoutes.get('/verify/:token', async (c) => {
   const outcome = await peekVerification(getDb(c.env.DB), c.req.param('token'));
   c.header('Cache-Control', 'no-store');
   c.header('Referrer-Policy', 'no-referrer');
-  if (!outcome.ok) return c.html(page('Link not usable', `<p>${FAILURE[outcome.reason]}</p>`), 410);
+  if (!outcome.ok) return c.html(page('Link not usable', `<p>${FAILURE[outcome.reason]}</p>`, 'warning'), 410);
   return c.html(
     page(
       'Confirm calendar invites',
-      '<p>Confirm that you want to receive calendar invites at this address. You can ignore this page to receive nothing.</p><form method="post"><button type="submit">Confirm</button></form>',
+      '<p>Confirm that you want calendar invites at this address. Ignore this page to receive nothing.</p><form method="post"><button type="submit">Confirm</button></form>',
     ),
   );
 });
@@ -389,9 +392,9 @@ emailVerifyRoutes.post('/verify/:token', async (c) => {
   const outcome = await consumeVerification(db, c.req.param('token'));
   c.header('Cache-Control', 'no-store');
   c.header('Referrer-Policy', 'no-referrer');
-  if (!outcome.ok) return c.html(page('Link not usable', `<p>${FAILURE[outcome.reason]}</p>`), 410);
+  if (!outcome.ok) return c.html(page('Link not usable', `<p>${FAILURE[outcome.reason]}</p>`, 'warning'), 410);
   enqueueReconcile(c, { kind: 'member', memberId: outcome.output.familyMemberId });
-  return c.html(page('Confirmed', '<p>Calendar invites will now arrive at this address.</p>'));
+  return c.html(page('Confirmed', '<p>Calendar invites will now arrive at this address. You can close this page.</p>', 'success'));
 });
 
 // --- Public unsubscribe link ---------------------------------------------------
@@ -407,18 +410,26 @@ emailVerifyRoutes.post('/verify/:token', async (c) => {
  */
 export const emailUnsubscribeRoutes = new Hono<HonoEnv>();
 
+/** The mark in the header of outbound mail (public; see lib/logo.ts). */
+emailUnsubscribeRoutes.get('/logo.png', (c) =>
+  c.body(logoPngBytes(), 200, {
+    'Content-Type': 'image/png',
+    'Cache-Control': 'public, max-age=604800, immutable',
+  }),
+);
+
 emailUnsubscribeRoutes.get('/unsubscribe/:token', async (c) => {
   const recipient = await recipientByToken(getDb(c.env.DB), c.req.param('token'));
   c.header('Cache-Control', 'no-store');
   c.header('Referrer-Policy', 'no-referrer');
-  if (!recipient) return c.html(page('Link not usable', `<p>${FAILURE.invalid}</p>`), 404);
+  if (!recipient) return c.html(page('Link not usable', `<p>${FAILURE.invalid}</p>`, 'warning'), 404);
   if (recipient.unsubscribedAt) {
     return c.html(
       page(
         'Unsubscribed',
         '<p>This address gets no calendar invites or confirmation requests.</p><form method="post" action="../resubscribe/' +
           encodeURIComponent(c.req.param('token')) +
-          '"><button type="submit">Allow them again</button></form>',
+          '"><button type="submit" class="secondary">Allow them again</button></form>',
       ),
     );
   }
@@ -434,13 +445,14 @@ emailUnsubscribeRoutes.post('/unsubscribe/:token', async (c) => {
   const email = await setUnsubscribed(getDb(c.env.DB), c.req.param('token'), true);
   c.header('Cache-Control', 'no-store');
   c.header('Referrer-Policy', 'no-referrer');
-  if (!email) return c.html(page('Link not usable', `<p>${FAILURE.invalid}</p>`), 404);
+  if (!email) return c.html(page('Link not usable', `<p>${FAILURE.invalid}</p>`, 'warning'), 404);
   return c.html(
     page(
       'Unsubscribed',
       '<p>No more calendar invites or confirmation requests will be sent to this address. Invites already in your calendar stay there.</p><form method="post" action="../resubscribe/' +
         encodeURIComponent(c.req.param('token')) +
-        '"><button type="submit">Undo</button></form>',
+        '"><button type="submit" class="secondary">Undo</button></form>',
+      'success',
     ),
   );
 });
@@ -449,11 +461,12 @@ emailUnsubscribeRoutes.post('/resubscribe/:token', async (c) => {
   const email = await setUnsubscribed(getDb(c.env.DB), c.req.param('token'), false);
   c.header('Cache-Control', 'no-store');
   c.header('Referrer-Policy', 'no-referrer');
-  if (!email) return c.html(page('Link not usable', `<p>${FAILURE.invalid}</p>`), 404);
+  if (!email) return c.html(page('Link not usable', `<p>${FAILURE.invalid}</p>`, 'warning'), 404);
   return c.html(
     page(
       'Invites allowed again',
       '<p>Invites you had already confirmed will resume. Nothing new is sent to this address unless you confirm it.</p>',
+      'success',
     ),
   );
 });

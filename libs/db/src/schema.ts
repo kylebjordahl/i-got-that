@@ -31,6 +31,7 @@ import {
   PushPlatform,
   TaskCreatedVia,
   TaskResultType,
+  TaskRuleResultType,
   TaskRuleScope,
   TaskStatus,
   TaskType,
@@ -60,6 +61,11 @@ export const users = sqliteTable('users', {
   // separately, on email delivery targets.
   username: text('username').notNull().unique(),
   displayName: text('display_name').notNull(),
+  // Push a "reconnect your calendar account" alert when one of this user's
+  // accounts stops authenticating (Me → Notifications toggle).
+  reauthAlertsEnabled: integer('reauth_alerts_enabled', { mode: 'boolean' })
+    .notNull()
+    .default(true),
   createdAt: createdAt(),
 });
 
@@ -95,6 +101,11 @@ export const families = sqliteTable('families', {
   threadingThresholdMinutes: integer('threading_threshold_minutes')
     .notNull()
     .default(30),
+  // Cron-tick lease (see `services/family-lease.ts`): while this is in the
+  // future a scheduled tick for the family is already running, so the next
+  // one skips it. Expires on its own if a tick dies without releasing it.
+  // Null ⇒ no tick holds the family. Request paths do NOT take it.
+  pipelineLeaseUntil: integer('pipeline_lease_until', { mode: 'timestamp_ms' }),
   createdAt: createdAt(),
 });
 
@@ -180,6 +191,14 @@ export const externalAccounts = sqliteTable(
     credentialsRef: text('credentials_ref').references(() => secrets.id, {
       onDelete: 'set null',
     }),
+    // Set when a sync through this account failed in a way only its owner can
+    // fix by reconnecting (a revoked/expired grant, a missing scope); cleared
+    // by the next successful sync or a reconnect. Drives the Home screen's
+    // call to action and the reauth push.
+    authFailedAt: integer('auth_failed_at', { mode: 'timestamp_ms' }),
+    authFailureMessage: text('auth_failure_message'),
+    // When the reauth push for the current failure went out — one per episode.
+    reauthNotifiedAt: integer('reauth_notified_at', { mode: 'timestamp_ms' }),
     createdAt: createdAt(),
   },
   (t) => ({
@@ -225,6 +244,16 @@ export const feeds = sqliteTable(
     timezone: text('timezone'),
     refreshMinutes: integer('refresh_minutes').notNull().default(360),
     etag: text('etag'),
+    // How far ahead the last *full parse* of an ICS feed expanded its
+    // recurrence rules (that parse's `windowEnd`). `source_events` only holds
+    // occurrences inside the window of the last full parse, and a 304 never
+    // parses — so with a stable ETag this stays put while the synthesis window
+    // keeps moving forward. Ingest reads it to stop sending `If-None-Match`
+    // once the stored expansion no longer comfortably covers the window. Null ⇒
+    // never expanded (a feed from before the column existed re-expands on its
+    // next poll). ICS feeds only; account/busy feeds fetch the window afresh
+    // every time.
+    expandedThrough: integer('expanded_through', { mode: 'timestamp_ms' }),
     lastSyncedAt: integer('last_synced_at', { mode: 'timestamp_ms' }),
     lastRefreshRequestedAt: integer('last_refresh_requested_at', {
       mode: 'timestamp_ms',
@@ -239,6 +268,16 @@ export const feeds = sqliteTable(
     // Why the last attempt failed, so a stuck feed is visible instead of just
     // silently serving whatever it had ingested before. Null when healthy.
     lastErrorMessage: text('last_error_message'),
+    // Consecutive fetches whose stale-event sweep looked like a bad read rather
+    // than a real removal (an empty or near-empty calendar over a populated
+    // one) and was held back — see `deleteStaleSourceEvents`. The sweep only
+    // goes through once this reaches its limit and the hold is old enough
+    // (`suspiciousSince`); any ordinary sweep resets both.
+    suspiciousSweepCount: integer('suspicious_sweep_count').notNull().default(0),
+    // When the first of those held sweeps happened (null when the count is 0).
+    // The count alone is paced by however often the feed happens to be fetched;
+    // releasing the held deletion also requires this to be old enough.
+    suspiciousSince: integer('suspicious_since', { mode: 'timestamp_ms' }),
     status: text('status', { enum: FeedStatus.options })
       .notNull()
       .default('active'),
@@ -350,6 +389,40 @@ export const linkBaselineChanges = sqliteTable(
   }),
 );
 
+/**
+ * One baseline day's hours, set by hand for that date only — "Tuesday I'm
+ * picking her up at 1:00" — so a one-off doesn't need a calendar event (and the
+ * conflict it would raise) just to move the day's end. It's the most specific
+ * thing that shapes a baseline day, so it beats a `modify_day` rule and the
+ * dated `link_baseline_changes` on its date; a `cancel_day` still cancels the
+ * day (there's no day left to adjust). Exception links only. The day itself
+ * stays the link's `bl:` event, so its tasks are healed onto the new hours
+ * rather than recreated. Synthesis deletes rows whose date has left the
+ * window (`loadDayOverrides`), so this only ever holds today and later.
+ */
+export const linkDayOverrides = sqliteTable(
+  'link_day_overrides',
+  {
+    id: id(),
+    familyId: text('family_id')
+      .notNull()
+      .references(() => families.id, { onDelete: 'cascade' }),
+    linkId: text('link_id')
+      .notNull()
+      .references(() => familyMemberFeeds.id, { onDelete: 'cascade' }),
+    // Local calendar date (YYYY-MM-DD, the feed's timezone) — the `bl:` key's.
+    date: text('date').notNull(),
+    // Wall-clock hours in the feed's timezone, as the link's own are.
+    dayStart: text('day_start').notNull(),
+    dayEnd: text('day_end').notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => ({
+    linkDateUq: uniqueIndex('link_day_overrides_link_date_uq').on(t.linkId, t.date),
+    familyIdx: index('link_day_overrides_family_idx').on(t.familyId),
+  }),
+);
+
 // --- Source events -------------------------------------------------------
 
 export const sourceEvents = sqliteTable(
@@ -376,10 +449,23 @@ export const sourceEvents = sqliteTable(
     // makes, so a feed whose events are geocoded upstream keeps travel time
     // all the way out to a claimed drop-off/pickup. Null ⇒ free text only.
     locationGeo: text('location_geo', { mode: 'json' }).$type<GeoLocation>(),
+    // The event's free-text body (VEVENT DESCRIPTION / Google `description`),
+    // cut to `MAX_DESCRIPTION_CHARS` at ingest. It exists for RULE MATCHING
+    // only: a `description` / `any_text` link rule reads it through synthesis,
+    // and task-gen looks it up here for the feed events it types. It is
+    // deliberately NOT copied onto `calendar_events.description` for a feed
+    // event — that column feeds the mirror and email invites, and a feed body
+    // (often a newsletter) shouldn't land on a member's calendar unasked.
+    description: text('description'),
     raw: text('raw'),
     contentHash: text('content_hash').notNull(),
-    // The content_hash synthesis last consumed. Needs (re)processing iff
-    // synthesizedHash != contentHash.
+    // DEPRECATED — nothing writes or reads this any more (#265). It used to
+    // hold the content_hash synthesis last consumed, stamped with one UPDATE per
+    // changed occurrence on every run, but no query ever filtered on it:
+    // synthesis re-derives the whole desired set each run and skips unchanged
+    // calendar_events by their own content_hash. The column stays only so
+    // dropping it doesn't cost a migration (and a table rebuild) of its own;
+    // remove it with the next schema change that touches source_events.
     synthesizedHash: text('synthesized_hash'),
     // Manually marked unneeded (e.g. a bad feed event): excluded from
     // synthesis and the exception resolver. Null ⇒ active.
@@ -442,7 +528,8 @@ export const linkRules = sqliteTable(
 
 /**
  * One rule in a member's task-generation pipeline. Decides whether a matched
- * event generates a `transition` (drop-off + pickup) or an `attendance` task.
+ * event generates a `transition` (drop-off + pickup), an `attendance` task, or
+ * `none` (no tasks at all — the event stays on the calendar).
  * `scope` = `this_calendar` (only the calendar named by `linkId`; null linkId =
  * the member's own unified/direct calendar) or `all_calendars` (every calendar
  * of the member). Rules share one `position` order per member; when a calendar
@@ -473,7 +560,7 @@ export const taskRules = sqliteTable(
     }).notNull(),
     matchOp: text('match_op', { enum: OverrideMatchOp.options }).notNull(),
     matchValue: text('match_value'),
-    resultType: text('result_type', { enum: TaskResultType.options }).notNull(),
+    resultType: text('result_type', { enum: TaskRuleResultType.options }).notNull(),
     // Only meaningful when resultType = transition.
     dropoffWindowMin: integer('dropoff_window_min'),
     pickupWindowMin: integer('pickup_window_min'),
@@ -738,6 +825,15 @@ export const tasks = sqliteTable(
     // tasks ("what's outstanding tomorrow"), which the status index above can't
     // serve — it has nothing on `dtstart`.
     familyStartIdx: index('tasks_family_start_idx').on(t.familyId, t.dtstart),
+    // One generated task per (event, type). Task-gen is snapshot-read → diff →
+    // write with no lock, so two overlapping runs (cron tick + a route handler
+    // that resynthesizes inline) both decide to insert the same drop-off; this
+    // makes the loser's insert a no-op (`onConflictDoNothing`) instead of a
+    // permanent extra unclaimed task. Partial: manual / converted tasks and
+    // free-standing tasks (null event) are not constrained.
+    generatedEventTypeUq: uniqueIndex('tasks_generated_event_type_uq')
+      .on(t.calendarEventId, t.type)
+      .where(sql`${t.createdVia} = 'generated' AND ${t.calendarEventId} IS NOT NULL`),
   }),
 );
 
@@ -831,6 +927,12 @@ export const calendarEvents = sqliteTable(
     linkId: text('link_id').references(() => familyMemberFeeds.id, {
       onDelete: 'cascade',
     }),
+    // `sourceEventId` is a lifetime tie: only stamp it on a row that should die
+    // with its source event (`ev:`, `fb:`, `pd:`, and `cf:` segments of those).
+    // A `bl:` baseline day (and the `cf:` segments cut from it) is the link's own
+    // schedule, so it carries null — tying it to the exception event that merely
+    // modified it deleted it, and orphaned the tasks claimed on it, whenever the
+    // feed dropped that event. (`matchedRuleId` is SET NULL, so it's safe.)
     sourceEventId: text('source_event_id').references(() => sourceEvents.id, {
       onDelete: 'cascade',
     }),
@@ -891,6 +993,71 @@ export const calendarEvents = sqliteTable(
 );
 
 /**
+ * A one-off omission: task rule `ruleId` is skipped for this one calendar event,
+ * so the event falls through to the next matching rule (or its calendar's
+ * default) as if the rule didn't match it. Made from a rule's match list, for
+ * the occasional exception a rule shouldn't be loosened or tightened around.
+ * Calendar-event ids are stable (synthesis upserts by synthKey), and the row
+ * goes with the event or the rule.
+ */
+export const taskRuleExceptions = sqliteTable(
+  'task_rule_exceptions',
+  {
+    id: id(),
+    familyId: text('family_id')
+      .notNull()
+      .references(() => families.id, { onDelete: 'cascade' }),
+    ruleId: text('rule_id')
+      .notNull()
+      .references(() => taskRules.id, { onDelete: 'cascade' }),
+    calendarEventId: text('calendar_event_id')
+      .notNull()
+      .references(() => calendarEvents.id, { onDelete: 'cascade' }),
+    createdAt: createdAt(),
+  },
+  (t) => ({
+    ruleEventUq: uniqueIndex('task_rule_exceptions_rule_event_uq').on(
+      t.ruleId,
+      t.calendarEventId,
+    ),
+    eventIdx: index('task_rule_exceptions_event_idx').on(t.calendarEventId),
+  }),
+);
+
+/**
+ * A one-off omission from an assignment rule: rule `ruleId` doesn't claim the
+ * `taskType` task of this one calendar event, so it falls to the next matching
+ * rule or stays unclaimed. Keyed by event + type rather than task id because an
+ * unowned task row is deleted and recreated when its event's types change; the
+ * (event, type) pair is what task-gen keeps one task per.
+ */
+export const assignmentRuleExceptions = sqliteTable(
+  'assignment_rule_exceptions',
+  {
+    id: id(),
+    familyId: text('family_id')
+      .notNull()
+      .references(() => families.id, { onDelete: 'cascade' }),
+    ruleId: text('rule_id')
+      .notNull()
+      .references(() => assignmentRules.id, { onDelete: 'cascade' }),
+    calendarEventId: text('calendar_event_id')
+      .notNull()
+      .references(() => calendarEvents.id, { onDelete: 'cascade' }),
+    taskType: text('task_type', { enum: TaskType.options }).notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => ({
+    ruleEventTypeUq: uniqueIndex('assignment_rule_exceptions_rule_event_type_uq').on(
+      t.ruleId,
+      t.calendarEventId,
+      t.taskType,
+    ),
+    eventIdx: index('assignment_rule_exceptions_event_idx').on(t.calendarEventId),
+  }),
+);
+
+/**
  * A member's designated external target calendar — the write-through mirror of
  * their unified calendar (and the source of human events read back into it).
  * At most one per member; a member without a row still has a fully working
@@ -928,6 +1095,22 @@ export const memberCalendars = sqliteTable(
     active: integer('active', { mode: 'boolean' }).notNull().default(true),
     lastMirroredAt: integer('last_mirrored_at', { mode: 'timestamp_ms' }),
     lastReadBackAt: integer('last_read_back_at', { mode: 'timestamp_ms' }),
+    // Durable health for each direction, the target calendar's counterpart of
+    // `feeds.lastAttemptedAt` / `consecutiveFailures` / `lastErrorMessage`.
+    // `last*At` above only moves on success (read-back) or completion (mirror),
+    // so on their own a target that has stopped working just looks idle. The
+    // attempt stamp moves on every try; the failure count is consecutive
+    // failed tries (incremented in SQL, cleared by the next good one); the
+    // message says why. Read-back: a throw, or a target whose credential
+    // can't be used at all. Mirror: any per-event error, an event held back
+    // after repeated rejections (see `event_mirrors.failure_count`), or a
+    // target whose credential can't be used.
+    readBackAttemptedAt: integer('read_back_attempted_at', { mode: 'timestamp_ms' }),
+    readBackFailures: integer('read_back_failures').notNull().default(0),
+    lastReadBackError: text('last_read_back_error'),
+    mirrorAttemptedAt: integer('mirror_attempted_at', { mode: 'timestamp_ms' }),
+    mirrorFailures: integer('mirror_failures').notNull().default(0),
+    lastMirrorError: text('last_mirror_error'),
     createdAt: createdAt(),
   },
   (t) => ({
@@ -960,7 +1143,20 @@ export const eventMirrors = sqliteTable(
     status: text('status', { enum: MirrorStatus.options })
       .notNull()
       .default('sent'),
+    // Null on a row whose event has never been delivered — a new event whose
+    // first write failed (status 'failed', `externalRef` null). The row exists
+    // so the failure has somewhere to live; cancelling it is a no-op remotely.
     sentAt: integer('sent_at', { mode: 'timestamp_ms' }),
+    // Per-event failure bookkeeping, so one event the target keeps refusing
+    // (a Google 400) is a recorded, bounded problem instead of a retry loop
+    // that reruns the whole member mirror forever. `failureCount` is the
+    // number of consecutive *rejections* of exactly `failedPayloadHash`'s
+    // content; at MIRROR_REJECTION_LIMIT the mirror stops sending that content
+    // and retries only when the payload (and so its hash) changes. `lastError`
+    // is the most recent failure of any kind. All three clear on success.
+    failureCount: integer('failure_count').notNull().default(0),
+    lastError: text('last_error'),
+    failedPayloadHash: text('failed_payload_hash'),
     createdAt: createdAt(),
   },
   (t) => ({
@@ -1009,6 +1205,10 @@ export const emailOutputs = sqliteTable(
     // travel block), and mark its title with 🚗. For recipients whose calendar
     // has no travel-time field of its own — which is most of them.
     padTravelTime: integer('pad_travel_time', { mode: 'boolean' }).notNull().default(false),
+    // Mask: when set, this replaces every invite's title and the event's other
+    // non-time properties (description, location) are dropped. Travel padding
+    // still applies.
+    maskTitle: text('mask_title'),
     active: integer('active', { mode: 'boolean' }).notNull().default(true),
     verifiedAt: integer('verified_at', { mode: 'timestamp_ms' }),
     lastMirroredAt: integer('last_mirrored_at', { mode: 'timestamp_ms' }),
@@ -1308,6 +1508,80 @@ export const notificationSchedules = sqliteTable(
   }),
 );
 
+/**
+ * "Email school" settings for one child-to-school-calendar link: where the
+ * absence notice goes and how it is worded. No recipients means the feature is
+ * off. Nothing is ever sent from the server (the phone's Mail app does it), so
+ * the addresses are never verified.
+ */
+export const absenceNoticeSettings = sqliteTable(
+  'absence_notice_settings',
+  {
+    id: id(),
+    familyId: text('family_id')
+      .notNull()
+      .references(() => families.id, { onDelete: 'cascade' }),
+    linkId: text('link_id')
+      .notNull()
+      .references(() => familyMemberFeeds.id, { onDelete: 'cascade' }),
+    toAddresses: text('to_addresses', { mode: 'json' })
+      .notNull()
+      .$type<string[]>(),
+    ccAddresses: text('cc_addresses', { mode: 'json' })
+      .notNull()
+      .$type<string[]>(),
+    subjectTemplate: text('subject_template').notNull(),
+    bodyTemplate: text('body_template').notNull(),
+    includeReason: integer('include_reason', { mode: 'boolean' })
+      .notNull()
+      .default(false),
+    createdAt: createdAt(),
+  },
+  (t) => ({
+    linkUq: uniqueIndex('absence_notice_settings_link_uq').on(t.linkId),
+    familyIdx: index('absence_notice_settings_family_idx').on(t.familyId),
+  }),
+);
+
+/**
+ * Record that an absence email was sent for one child + school link + school
+ * date. `gapStamp` snapshots the gap(s) that were emailed; when the current
+ * computed gap differs the notice is outstanding again ("needs update").
+ */
+export const absenceNotices = sqliteTable(
+  'absence_notices',
+  {
+    id: id(),
+    familyId: text('family_id')
+      .notNull()
+      .references(() => families.id, { onDelete: 'cascade' }),
+    familyMemberId: text('family_member_id')
+      .notNull()
+      .references(() => familyMembers.id, { onDelete: 'cascade' }),
+    linkId: text('link_id')
+      .notNull()
+      .references(() => familyMemberFeeds.id, { onDelete: 'cascade' }),
+    // School date, YYYY-MM-DD in the school feed's timezone.
+    date: text('date').notNull(),
+    sentByMemberId: text('sent_by_member_id').references(() => familyMembers.id, {
+      onDelete: 'set null',
+    }),
+    sentAt: integer('sent_at', { mode: 'timestamp_ms' }).notNull(),
+    gapStamp: text('gap_stamp').notNull(),
+  },
+  (t) => ({
+    keyUq: uniqueIndex('absence_notices_key_uq').on(
+      t.familyMemberId,
+      t.linkId,
+      t.date,
+    ),
+    familyDateIdx: index('absence_notices_family_date_idx').on(
+      t.familyId,
+      t.date,
+    ),
+  }),
+);
+
 export const schema = {
   users,
   identities,
@@ -1319,7 +1593,10 @@ export const schema = {
   sourceEvents,
   linkRules,
   linkBaselineChanges,
+  linkDayOverrides,
   taskRules,
+  taskRuleExceptions,
+  assignmentRuleExceptions,
   pendingDecisions,
   conflicts,
   tasks,
@@ -1338,6 +1615,8 @@ export const schema = {
   appleNotificationReceipts,
   pushDevices,
   notificationSchedules,
+  absenceNoticeSettings,
+  absenceNotices,
 };
 
 // Keep `sql` referenced for future raw defaults without tripping lint.

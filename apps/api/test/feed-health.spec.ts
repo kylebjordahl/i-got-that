@@ -11,11 +11,12 @@ import {
   feeds,
   getDb,
   sourceEvents,
+  tasks,
 } from '@igt/db';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { scheduled } from '../src/scheduled.js';
 import { ingestFeed, isFeedDue } from '../src/services/ingest.js';
-import { authed, call, createFamily, login } from './helpers.js';
+import { authed, call, createFamily, login, setupFamily } from './helpers.js';
 
 const MINUTE = 60_000;
 const FEED_ORIGIN = 'https://feed.example.com';
@@ -116,6 +117,26 @@ describe('feed health: recording why a feed is stuck', () => {
     expect(healthy.lastSyncedAt).not.toBeNull();
   });
 
+  it('counts every failure when attempts overlap (cron + a refresh both holding the same row)', async () => {
+    // Both attempts start from the same in-memory row (consecutiveFailures: 0).
+    // Writing `row.consecutiveFailures + 1` back from it makes them both store 1;
+    // the increment has to happen in SQL so each one lands.
+    const { feed, db } = await setupFeed('feed-health-concurrent@example.com');
+    const fetchImpl = (async () => {
+      throw new Error('getaddrinfo ENOTFOUND feed.example.com');
+    }) as unknown as typeof fetch;
+
+    const outcomes = await Promise.allSettled([
+      ingestFeed(db, feed, { fetchImpl }),
+      ingestFeed(db, feed, { fetchImpl }),
+    ]);
+    expect(outcomes.map((o) => o.status)).toEqual(['rejected', 'rejected']);
+
+    const failed = await reload(db, feed.id);
+    expect(failed.status).toBe('error');
+    expect(failed.consecutiveFailures).toBe(2);
+  });
+
   it('surfaces the failure message on the feeds list', async () => {
     const { admin, familyId, feed, db } = await setupFeed('feed-health-list@example.com');
     const fetchImpl = (async () => {
@@ -154,6 +175,50 @@ describe('feed health: recording why a feed is stuck', () => {
     expect(cleared.consecutiveFailures).toBe(0);
     expect(cleared.lastErrorMessage).toBeNull();
   });
+
+  it('shows a held-back sweep on the feeds list while the feed stays active, and an admin reset starts the count and clock over', async () => {
+    // An empty calendar served over a populated one is not a failed read — the
+    // feed stays 'active' and on its normal poll interval — but the reason its
+    // events haven't gone away has to be visible somewhere.
+    const { admin, familyId, feed, db } = await setupFeed('feed-health-held@example.com');
+    let body = ics(['a', 'b', 'c']);
+    const fetchImpl = (async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      text: async () => body,
+    })) as unknown as typeof fetch;
+    await ingestFeed(db, feed, { fetchImpl });
+    body = ics([]);
+    await ingestFeed(db, await reload(db, feed.id), { fetchImpl });
+
+    const listRes = await call(`/families/${familyId}/feeds`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    const { feeds: rows } = (await listRes.json()) as {
+      feeds: { id: string; status: string; lastErrorMessage: string | null }[];
+    };
+    const listed = rows.find((r) => r.id === feed.id)!;
+    expect(listed.status).toBe('active');
+    expect(listed.lastErrorMessage).toBe(
+      'suspicious fetch: 3 of 3 in-window events missing — holding them (1/3)',
+    );
+    const held = await reload(db, feed.id);
+    expect(held.suspiciousSweepCount).toBe(1);
+    expect(held.suspiciousSince).not.toBeNull();
+    expect(await db.select().from(sourceEvents).where(eq(sourceEvents.feedId, feed.id))).toHaveLength(3);
+
+    const res = await call(`/families/${familyId}/feeds/${feed.id}`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${admin.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'active' }),
+    });
+    expect(res.status).toBe(200);
+    const cleared = await reload(db, feed.id);
+    expect(cleared.suspiciousSweepCount).toBe(0);
+    expect(cleared.suspiciousSince).toBeNull();
+    expect(cleared.lastErrorMessage).toBeNull();
+  });
 });
 
 describe('feed health: a forced refresh is unconditional', () => {
@@ -186,6 +251,70 @@ describe('feed health: a forced refresh is unconditional', () => {
     await ingestFeed(db, await reload(db, feed.id), { fetchImpl, force: true });
     expect(seen[2]).not.toHaveProperty('If-None-Match');
     expect(seen[2]!['cache-control']).toBe('no-cache');
+  });
+});
+
+describe('feed health: refreshing a feed that cannot be read', () => {
+  it('reports the ingest failure in a 200 and still synthesizes, reads back and generates tasks', async () => {
+    // The source is down, but everything after ingest works off the rows already
+    // there. Synthesis in particular is what rolls the 30-day window and
+    // generates an exception feed's baseline days from the link's config alone,
+    // so a person pressing Refresh on a broken feed used to get a 500 and none
+    // of it.
+    const fam = await setupFamily('feed-health-refresh-down@example.com');
+    const db = getDb(env.DB);
+    const feed = (
+      await db
+        .insert(feeds)
+        .values({
+          familyId: fam.familyId,
+          kind: 'ics',
+          url: `${FEED_ORIGIN}/refresh-down.ics`,
+          mode: 'exception',
+          sourceCalendarName: 'Lincoln Elementary',
+        })
+        .returning()
+    )[0]!;
+    await db.insert(familyMemberFeeds).values({
+      familyId: fam.familyId,
+      feedId: feed.id,
+      familyMemberId: fam.childId,
+      weekdayMask: 127,
+      dayStart: '08:30',
+      dayEnd: '14:45',
+    });
+    fetchMock
+      .get(FEED_ORIGIN)
+      .intercept({ path: '/refresh-down.ics', method: 'GET' })
+      .reply(503, 'down');
+
+    const res = await call(
+      `/families/${fam.familyId}/feeds/${feed.id}/refresh`,
+      authed(fam.admin.token),
+    );
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      ingest: { feedId: string; fetched: boolean; processed: number; error?: string };
+      synthesis: { eventsUpserted: number };
+    };
+    // The same per-feed shape `/refresh-all` reports.
+    expect(body.ingest).toMatchObject({ feedId: feed.id, fetched: false, processed: 0 });
+    expect(body.ingest.error).toContain('503');
+    // ingestFeed still recorded the failure on the row.
+    const failed = await reload(db, feed.id);
+    expect(failed.status).toBe('error');
+    expect(failed.lastErrorMessage).toContain('503');
+    // Synthesis ran: baseline days exist...
+    expect(body.synthesis.eventsUpserted).toBeGreaterThan(0);
+    const days = await db
+      .select()
+      .from(calendarEvents)
+      .where(eq(calendarEvents.familyMemberId, fam.childId));
+    expect(days.length).toBeGreaterThanOrEqual(30);
+    // ...and so did task-gen, off them.
+    const generated = await db.select().from(tasks).where(eq(tasks.familyMemberId, fam.childId));
+    expect(generated.map((t) => t.type)).toEqual(expect.arrayContaining(['dropoff', 'pickup']));
   });
 });
 

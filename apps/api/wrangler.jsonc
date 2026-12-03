@@ -13,6 +13,25 @@
     // other behaviour change a date bump would bring in.
     "compatibility_flags": ["nodejs_compat", "cache_option_enabled"],
     "observability": { "enabled": true },
+    // Bundle `apps/api/legal/*.md` (Privacy Policy, Terms of Service) as
+    // strings — lib/legal.ts imports them and serves them at /legal/*.
+    "rules": [{ "type": "Text", "globs": ["**/*.md"], "fallthrough": true }],
+    // Raise the per-invocation CPU ceiling from the 30 s default to the Workers
+    // Paid maximum (5 min). The cron no longer runs the families itself: it
+    // enqueues one `family-pipeline` message per family (scheduled.ts), and the
+    // queue consumer runs that family's whole ingest → synthesis → read-back →
+    // conflicts → task-gen → claims → mirror → email pipeline in one
+    // invocation, which can outrun 30 s of CPU for a large family. CPU time
+    // only (waiting on CalDAV/Google costs none), and a ceiling rather than a
+    // charge — billing follows the CPU actually used — but it covers every
+    // invocation of this Worker, HTTP requests included. Unlike `vars`, wrangler
+    // lets the named envs below inherit `limits`, so it is set once, here.
+    // A consumer batch runs its messages one after another, each acked as it
+    // finishes, so a batch of `max_batch_size` families shares one invocation's
+    // budget (5 min CPU, 15 min wall) — kept at 10 because the mirror and digest
+    // jobs on the same queue are cheap and a killed batch only re-delivers its
+    // unfinished messages; lower it if family ticks start timing out.
+    "limits": { "cpu_ms": 300000 },
     "triggers": {
         // Tick every 15 min; the scheduled handler ingests feeds whose
         // refresh_minutes has elapsed.
@@ -124,8 +143,12 @@
             // to ship an env with neither. See docs/DEPLOYMENT.md § 6.
             "vars": {
                 "ENVIRONMENT": "staging",
-                "PUBLIC_ORIGIN": "https://staging.igt.kylebjordahl.com",
-                "ORGANIZER_EMAIL": "noreply.staging@igt.kylebjordahl.com",
+                // The app host (API at /api, web client at /) and the marketing site
+                // (homepage + /legal). Any other route below is a legacy alias — see
+                // apps/api/src/index.ts#hostRole.
+                "PUBLIC_ORIGIN": "https://app.staging.igt.fyi",
+                "SITE_ORIGIN": "https://www.staging.igt.fyi",
+                "ORGANIZER_EMAIL": "noreply.staging@igt.fyi",
                 // Allowed Apple `aud`s: the native iOS bundle id + the web Services ID.
                 "APPLE_CLIENT_IDS": "com.kylebjordahl.igt.staging,com.kylebjordahl.igt.web.staging",
                 "APPLE_WEB_CLIENT_ID": "com.kylebjordahl.igt.web.staging",
@@ -146,21 +169,25 @@
                 // telemetry); without them /ops/requests reports "not configured".
                 "OPS_ANALYTICS_DATASET": "igt_ops_staging",
             },
-            // The whole subdomain routes to this Worker (custom_domain provisions DNS
-            // + cert; the parent zone must be on Cloudflare). The Worker serves the
-            // API at /api, the web client at /app, and redirects / → /app.
+            // Each host routes to this Worker (custom_domain provisions DNS + cert;
+            // the zone must be on Cloudflare). The Worker picks what to serve from
+            // the host: PUBLIC_ORIGIN is the app, SITE_ORIGIN the site. The legacy
+            // host stays forever: installed app builds call its /api, and links
+            // already sent point at it (everything but /api 301s to the new hosts).
             "routes": [
-                {
-                    "pattern": "staging.igt.kylebjordahl.com",
-                    "custom_domain": true,
-                },
+                { "pattern": "app.staging.igt.fyi", "custom_domain": true },
+                { "pattern": "www.staging.igt.fyi", "custom_domain": true },
+                { "pattern": "staging.igt.kylebjordahl.com", "custom_domain": true },
             ],
-            // Flutter web build (CI runs `flutter build web --base-href /app/` into
-            // ./public/app). The Worker serves it via the ASSETS binding under /app.
+            // Flutter web build (CI runs `flutter build web --base-href /` into
+            // ./public). The Worker serves it via the ASSETS binding at the app
+            // host's root. Worker-first, so the host routing in index.ts sees every
+            // request — otherwise www.…/index.html would serve the web app.
             "assets": {
                 "directory": "./public",
                 "binding": "ASSETS",
                 "not_found_handling": "none",
+                "run_worker_first": true,
             },
             "d1_databases": [
                 {
@@ -189,9 +216,8 @@
                 ],
             },
             // Outbound mail (Cloudflare Email Service). Needs Workers Paid and
-            // igt.kylebjordahl.com onboarded as a sending domain — see
-            // docs/DEPLOYMENT.md § Outbound email. ORGANIZER_EMAIL above must be
-            // on that domain.
+            // igt.fyi onboarded as a sending domain — see docs/DEPLOYMENT.md
+            // § Outbound email. ORGANIZER_EMAIL above must be on that domain.
             "send_email": [{ "name": "EMAIL" }],
             // Per-request telemetry (middleware/telemetry.ts). The dataset is created
             // on first write; needs Workers Paid.
@@ -205,9 +231,12 @@
             // refuses to ship an env with neither. See docs/DEPLOYMENT.md § 6.
             "vars": {
                 "ENVIRONMENT": "production",
-                // Set to the production custom domain once provisioned (Terraform).
-                "PUBLIC_ORIGIN": "https://igt.kylebjordahl.com",
-                "ORGANIZER_EMAIL": "noreply@igt.kylebjordahl.com",
+                // The app host (API at /api, web client at /) and the marketing site
+                // (homepage + /legal). Any other route below is a legacy alias — see
+                // apps/api/src/index.ts#hostRole.
+                "PUBLIC_ORIGIN": "https://app.igt.fyi",
+                "SITE_ORIGIN": "https://www.igt.fyi",
+                "ORGANIZER_EMAIL": "noreply@igt.fyi",
                 // Allowed Apple `aud`s: the native iOS bundle id + the web Services ID.
                 "APPLE_CLIENT_IDS": "com.kylebjordahl.igt,com.kylebjordahl.igt.web",
                 "APPLE_WEB_CLIENT_ID": "com.kylebjordahl.igt.web",
@@ -228,20 +257,24 @@
                 // telemetry); without them /ops/requests reports "not configured".
                 "OPS_ANALYTICS_DATASET": "igt_ops_prod",
             },
-            // Single-origin layout, mirroring staging (see §7 of docs/DEPLOYMENT.md):
-            // custom_domain provisions DNS + cert on the parent Cloudflare zone.
+            // Mirrors staging (see §7 of docs/DEPLOYMENT.md), plus the igt.fyi apex
+            // as an alias that 301s to www. The legacy host stays forever (old app
+            // builds call its /api).
             "routes": [
-                {
-                    "pattern": "igt.kylebjordahl.com",
-                    "custom_domain": true,
-                },
+                { "pattern": "app.igt.fyi", "custom_domain": true },
+                { "pattern": "www.igt.fyi", "custom_domain": true },
+                { "pattern": "igt.fyi", "custom_domain": true },
+                { "pattern": "igt.kylebjordahl.com", "custom_domain": true },
             ],
-            // Flutter web build (CI runs `flutter build web --base-href /app/` into
-            // ./public/app). The Worker serves it via the ASSETS binding under /app.
+            // Flutter web build (CI runs `flutter build web --base-href /` into
+            // ./public). The Worker serves it via the ASSETS binding at the app
+            // host's root. Worker-first, so the host routing in index.ts sees every
+            // request — otherwise www.…/index.html would serve the web app.
             "assets": {
                 "directory": "./public",
                 "binding": "ASSETS",
                 "not_found_handling": "none",
+                "run_worker_first": true,
             },
             "d1_databases": [
                 {
@@ -269,9 +302,8 @@
                 ],
             },
             // Outbound mail (Cloudflare Email Service). Needs Workers Paid and
-            // igt.kylebjordahl.com onboarded as a sending domain — see
-            // docs/DEPLOYMENT.md § Outbound email. ORGANIZER_EMAIL above must be
-            // on that domain.
+            // igt.fyi onboarded as a sending domain — see docs/DEPLOYMENT.md
+            // § Outbound email. ORGANIZER_EMAIL above must be on that domain.
             "send_email": [{ "name": "EMAIL" }],
             // Per-request telemetry (middleware/telemetry.ts). The dataset is created
             // on first write; needs Workers Paid.

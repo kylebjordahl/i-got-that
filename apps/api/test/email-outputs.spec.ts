@@ -8,6 +8,7 @@ import {
   familyMembers,
   feeds,
   getDb,
+  memberCalendars,
   taskOwners,
   tasks,
 } from '@igt/db';
@@ -467,6 +468,45 @@ describe('email output reconcile', () => {
     expect(mirrors.map((m) => m.calendarEventId)).toEqual([cal.meeting.id]);
   });
 
+  it('anchors an invite to its feed zone, else the member calendar zone, else UTC', async () => {
+    const fam = await setupFamily('eo-tz@example.com');
+    const db = getDb(env.DB);
+    const cal = await seedCalendar(db, fam);
+    await verifiedOutput(fam.admin.token, fam.familyId, fam.adminMemberId, {
+      email: 'tz@example.com',
+      filters: { include: ['schedule'] },
+    });
+    const send = async () => {
+      const outbox = new DevOutbox();
+      await syncMemberEmailOutputs(db, outbox, fam.adminMemberId, NOW);
+      return ics(outbox.sent[0]!.mime);
+    };
+
+    // Nothing knows a zone: bare UTC, as before.
+    expect(await send()).toContain('DTSTART:20260706T200000Z');
+
+    // The member's target calendar supplies one when the feed has none.
+    await db.insert(memberCalendars).values({
+      familyId: fam.familyId,
+      familyMemberId: fam.adminMemberId,
+      targetMethod: 'google',
+      targetCalendarId: 'work',
+      timezone: 'America/Denver',
+    });
+    await db.delete(emailOutputMirrors);
+    const fallback = await send();
+    expect(fallback).toContain('DTSTART;TZID=America/Denver:20260706T140000');
+    expect(fallback).toContain('BEGIN:VTIMEZONE');
+
+    // The event's own feed zone wins over the member calendar's.
+    const ownFeed = (
+      await db.select().from(familyMemberFeeds).where(eq(familyMemberFeeds.id, cal.ownLink.id))
+    )[0]!;
+    await db.update(feeds).set({ timezone: 'America/New_York' }).where(eq(feeds.id, ownFeed.feedId));
+    await db.delete(emailOutputMirrors);
+    expect(await send()).toContain('DTSTART;TZID=America/New_York:20260706T160000');
+  });
+
   it('pads trips for travel when asked, marks them with a car, and re-sends on toggling', async () => {
     const fam = await setupFamily('eo-travel@example.com');
     const db = getDb(env.DB);
@@ -510,6 +550,49 @@ describe('email output reconcile', () => {
     expect(r.updated).toBe(1);
     expect(ics(unpadded.sent[0]!.mime)).toContain('SUMMARY:Drop-off');
     expect(ics(unpadded.sent[0]!.mime)).toContain('DTSTART:20260706T140000Z');
+  });
+
+  it('masks the title and strips non-time details, keeping the car on trips', async () => {
+    const fam = await setupFamily('eo-mask@example.com');
+    const db = getDb(env.DB);
+    const cal = await seedCalendar(db, fam);
+    await db
+      .update(calendarEvents)
+      .set({
+        location: 'Lincoln Elementary',
+        description: 'Bring the permission slip',
+        travelTimeOverrideMin: 20,
+      })
+      .where(eq(calendarEvents.id, cal.dropoff.id));
+    const output = await verifiedOutput(fam.admin.token, fam.familyId, fam.adminMemberId, {
+      email: 'mask@example.com',
+      padTravelTime: true,
+      maskTitle: 'Busy',
+      filters: { include: ['claimed_task', 'schedule'] },
+    });
+
+    const outbox = new DevOutbox();
+    await syncMemberEmailOutputs(db, outbox, fam.adminMemberId, NOW);
+    const all = outbox.sent.map((m) => ics(m.mime));
+    expect(all.length).toBeGreaterThan(1);
+    for (const body of all) {
+      expect(body).not.toContain('Drop-off');
+      expect(body).not.toContain('Book club');
+      expect(body).not.toContain('Lincoln Elementary');
+      expect(body).not.toContain('permission slip');
+      expect(body).not.toContain('LOCATION');
+    }
+    expect(all.some((b) => /SUMMARY:🚗 Busy/.test(b) && b.includes('DTSTART:20260706T134000Z'))).toBe(true);
+    expect(all.some((b) => /SUMMARY:Busy/.test(b))).toBe(true);
+
+    // Clearing the mask re-sends the real details.
+    await call(
+      `/families/${fam.familyId}/members/${fam.adminMemberId}/email-outputs/${output.id}`,
+      patched(fam.admin.token, { maskTitle: null }),
+    );
+    const unmasked = new DevOutbox();
+    await syncMemberEmailOutputs(db, unmasked, fam.adminMemberId, NOW);
+    expect(unmasked.sent.map((m) => ics(m.mime)).join('\n')).toContain('🚗 Drop-off');
   });
 
   it('includes busy blocks only when asked', async () => {
@@ -734,6 +817,7 @@ describe('unsubscribing', () => {
           atob(
             mime
               .slice(mime.indexOf('\r\n\r\n', mime.indexOf('Content-Type: text/plain')) + 4)
+              .split('\r\n--')[0]!
               .replace(/\r\n/g, ''),
           ),
           (ch) => ch.charCodeAt(0),
@@ -753,18 +837,52 @@ describe('unsubscribing', () => {
     ).rejects.toThrow(/unsubscribed/);
   });
 
+  it('serves the mail logo publicly as a small cacheable PNG', async () => {
+    const res = await call('/email/logo.png');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('image/png');
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    expect(Array.from(bytes.slice(1, 4))).toEqual([0x50, 0x4e, 0x47]);
+    expect(bytes.length).toBeLessThan(40_000);
+  });
+
   it('an unknown token is refused', async () => {
     expect((await call('/email/unsubscribe/deadbeef', { method: 'POST' })).status).toBe(404);
   });
 });
 
 describe('verification mail wording', () => {
-  /** The decoded body of the last mail the routes sent to `to`. */
-  function lastMailTo(to: string): string {
+  /** One decoded part (`text/plain` or `text/html`) of the last mail the routes sent to `to`. */
+  function lastMailTo(to: string, type: 'text/plain' | 'text/html' = 'text/plain'): string {
     const mail = [...devOutboxLog].reverse().find((m) => m.to === to)!;
-    const b64 = mail.mime.slice(mail.mime.indexOf('\r\n\r\n') + 4).replace(/\r\n/g, '');
+    const at = mail.mime.indexOf(`Content-Type: ${type}`);
+    const part = mail.mime.slice(mail.mime.indexOf('\r\n\r\n', at) + 4).split('\r\n--')[0]!;
+    const b64 = part.replace(/\r\n/g, '');
     return new TextDecoder().decode(Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0)));
   }
+
+  it('also sends a themed HTML part with the confirm button, escaping names', async () => {
+    const fam = await setupFamily('html-mail@example.com');
+    const db = getDb(env.DB);
+    await db
+      .update(familyMembers)
+      .set({ relationName: 'Kyle <b>"&' })
+      .where(eq(familyMembers.id, fam.adminMemberId));
+    const res = await createOutput(fam.admin.token, fam.familyId, fam.adminMemberId, {
+      email: 'html@example.com',
+    });
+    const { devToken } = (await res.json()) as { devToken: string };
+    const html = lastMailTo('html@example.com', 'text/html');
+    expect(html).toContain(`/email-outputs/verify/${devToken}`);
+    expect(html).toContain('>Confirm</a>');
+    // No absolute origin in tests, so no logo (a relative URL can't load in a mail).
+    expect(html).not.toContain('<img');
+    expect(html).toContain('background:#15121b');
+    expect(html).toContain('Kyle &lt;b&gt;&quot;&amp;');
+    expect(html).not.toContain('<b>');
+    // The text part stays complete for text-only clients.
+    expect(lastMailTo('html@example.com')).toContain(`/email-outputs/verify/${devToken}`);
+  });
 
   it("names the sender the way the family knows them, not the account's display name", async () => {
     // Like a Sign in with Apple account behind Hide My Email: the display name

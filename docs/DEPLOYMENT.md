@@ -36,10 +36,11 @@ Routing / KV later). Keep binding names in sync between the two.
    - **Account · D1 · Edit** (create DBs + apply migrations)
    - **Account · Queues · Edit** (delivery queue + dead-letter queue)
    - **Account · Workers R2 Storage · Edit** (Terraform state bucket; see §4)
-   - **Account · Email Routing · Edit** *(only once you wire inbound RSVP email)*
    - **Zone · DNS · Edit** + **Zone · Workers Routes · Edit** *(only if you put
      the API on a custom domain — see §6)*
    - **Zone · Zone WAF · Edit** (edge rate limiting rules — see §9)
+   - **Zone · Zone Settings · Edit** + **Zone · Email Routing Rules · Edit** on
+     `igt.fyi` (inbound calendar replies — see §12)
    Scope it to your account (and the specific zone, if using a custom domain).
 
 ### 2. GitHub repository secrets
@@ -155,7 +156,7 @@ echo "<another>"    | pnpm wrangler secret put KEK_V1 --env production
 ```
 
 Then confirm it took by opening
-<https://staging.igt.kylebjordahl.com/api/health> in a browser — expect
+<https://app.staging.igt.fyi/api/health> in a browser — expect
 `"secretsKek":"ok"`.
 
 A `wrangler secret` takes precedence over the same-named `vars` entry at
@@ -305,38 +306,48 @@ at it:
    distinct `KekVersionNotConfiguredError` (logged by
    `resolveAccountCredential`) rather than silently failing.
 
-### 7. Single-subdomain layout (one Worker serves API + web + redirect)
+### 7. Host layout (one Worker serves the app, the site, and the legacy host)
 
-Staging is configured to host everything on **one** subdomain
-(`staging.igt.kylebjordahl.com`), served by the API Worker:
+Each environment's one Worker serves several hostnames and picks what to serve
+from the request's host (`hostRole` in `apps/api/src/index.ts`):
 
-| Path | Serves |
-| --- | --- |
-| `/api/*` | the API (the Worker strips the `/api` prefix) |
-| `/app/*` | the Flutter **web client** (static assets, with SPA deep-link fallback) |
-| `/` (and anything else) | redirect → `/app/` |
+| Host | Staging | Production | Serves |
+| --- | --- | --- | --- |
+| app (`PUBLIC_ORIGIN`) | `app.staging.igt.fyi` | `app.igt.fyi` | `/api/*` → the API (prefix stripped); `/.well-known/apple-app-site-association`; everything else → the Flutter **web client** at the root (SPA fallback). `/legal/*` and the old `/app/*` prefix 301 away. |
+| site (`SITE_ORIGIN`) | `www.staging.igt.fyi` | `www.igt.fyi` | `/` → the public homepage (`lib/home.ts`; Google's OAuth verification reviews it); `/legal/privacy`, `/legal/terms` → the Privacy Policy / Terms of Service from `apps/api/legal/*.md`. `/legal` itself 301s to `/` (from every host). Anything else 301s to the app host. |
+| alias (any other routed host) | `staging.igt.kylebjordahl.com` | `igt.kylebjordahl.com`, `igt.fyi` | `/api/*` and the AASA, as before — **installed app builds before the domain move call this host's `/api`, so never remove its route**. `/` and `/legal/*` 301 to the site; everything else (incl. `/app/…`) 301s to the same path on the app host, so already-sent invite and sign-in links (`/app/#invite=…`) still land, with the fragment carried across by the browser. Invite and magic links *requested* through this host (by an older app build) stay on its `/app/`, the only path that build claims for Universal Links (`lib/hosts.ts#appLinkBase`). A web sign-in started here is sent to the app host first, where its callback lands. |
 
-This is wired in `apps/api/wrangler.jsonc` under `env.staging`:
-- a **custom-domain route** (`staging.igt.kylebjordahl.com`), and
-- an **`assets`** binding (`directory: ./public`, `binding: ASSETS`). CI runs
-  `flutter build web --base-href /app/ --dart-define=API_BASE_URL=/api` and
-  stages it into `apps/api/public/app/` before `wrangler deploy`, so the web
-  client calls the API on the **same origin** at `/api`.
+This is wired in `apps/api/wrangler.jsonc` per env:
+- **custom-domain routes** for every host above, and `PUBLIC_ORIGIN` /
+  `SITE_ORIGIN` naming the app and site hosts;
+- an **`assets`** binding (`directory: ./public`, `binding: ASSETS`,
+  `run_worker_first: true` — so the host routing sees every request; without it
+  `www.…/index.html` would serve the web app). CI runs
+  `flutter build web --base-href / --dart-define=API_BASE_URL=/api` and stages
+  it as `apps/api/public/` before `wrangler deploy`, so the web client calls
+  the API on the **same origin** at `/api`.
 
 The routing is gated on the `ASSETS` binding, so local `wrangler dev` and the
 tests (no binding) still serve the API directly at the root.
 
 **Prerequisites:**
-1. The parent zone (`kylebjordahl.com`, or a delegated `igt.kylebjordahl.com`)
-   must be on **Cloudflare** — `custom_domain: true` provisions the
-   `staging.igt.kylebjordahl.com` DNS record + TLS cert automatically.
-2. The API token needs **Zone · DNS · Edit** + **Zone · Workers Routes · Edit**
-   on that zone (in addition to the account scopes in §1).
-3. **Native (iOS) clients** aren't same-origin — build them with
-   `--dart-define=API_BASE_URL=https://staging.igt.kylebjordahl.com/api`.
+1. Both zones (`igt.fyi` and the legacy `kylebjordahl.com`) must be on
+   **Cloudflare** in this account — `custom_domain: true` provisions each
+   hostname's DNS record + TLS cert automatically (deeper names like
+   `app.staging.igt.fyi` included — the custom domain gets its own
+   certificate), and a deploy naming a host in a zone the account doesn't have
+   fails. Delete any existing DNS record for those hostnames first (a
+   registrar's parking CNAME, say): a custom domain can't be created over one.
+2. The API token needs **Zone · DNS · Edit**, **Zone · Workers Routes · Edit**
+   and **Zone · Zone WAF · Edit** on both zones (in addition to the account
+   scopes in §1).
+3. **Native clients** aren't same-origin — they're built with
+   `--dart-define=API_BASE_URL=https://app.igt.fyi/api` (staging:
+   `https://app.staging.igt.fyi/api`; see `deploy.yml`).
 
-Production mirrors this on `igt.kylebjordahl.com` (`routes` + `assets` blocks
-under `env.production`) — same prerequisites apply to that zone.
+Web sessions are a host-only cookie, so a browser that was signed in on the
+legacy host signs in once more on the app host. Native sessions are bearer
+tokens and don't care which host they're sent to.
 
 **Telling the two apart:** every client build (web and iOS) also gets
 `--dart-define=APP_ENV=staging|production`. Staging draws a small amber "BETA"
@@ -510,17 +521,20 @@ auth rejection would (`{"error":"too_many_requests"}`), not Cloudflare's
 default HTML block page.
 
 Unlike the D1/Queue resources above, this rule is **zone-scoped**, so it
-needs the zone backing your custom domain (§7) — set `cloudflare_zone_id` in
-your `*.tfvars` for a local apply (find it on the zone's Overview page in the
+needs the zones backing the custom domains (§7) — set `cloudflare_zone_id`
+(the legacy `kylebjordahl.com` zone) and `cloudflare_igt_fyi_zone_id` (the
+`igt.fyi` zone; its own ruleset, `rate_limiting_igt_fyi`) in your `*.tfvars`
+for a local apply (find it on the zone's Overview page in the
 dashboard) and make sure the API token has the **Zone · Zone WAF · Edit**
 permission from §1. If you haven't set up a custom domain yet, this resource
 has nothing to attach to — hold off on `terraform apply` for it until §7 is
 done.
 
-**CI needs this too, as a repo secret**: `deploy.yml` passes it to Terraform
-as `TF_VAR_cloudflare_zone_id: ${{ secrets.CLOUDFLARE_ZONE_ID }}`. Since
-staging and production share one parent zone (§7), a single repo-level
-`CLOUDFLARE_ZONE_ID` secret covers both — set it once (Settings → Secrets and
+**CI needs these too, as repo secrets**: `deploy.yml` passes them to Terraform
+as `TF_VAR_cloudflare_zone_id: ${{ secrets.CLOUDFLARE_ZONE_ID }}` and
+`TF_VAR_cloudflare_igt_fyi_zone_id: ${{ secrets.CLOUDFLARE_IGT_FYI_ZONE_ID }}`.
+Since staging and production share each zone (§7), one repo-level secret per
+zone covers both environments — set them once (Settings → Secrets and
 variables → Actions). The `cloudflare_zone_id` variable has no default, and
 the `terraform apply` step runs with `-input=false`, so a missing secret now
 fails the "Terraform apply" step immediately with a clear "no value for
@@ -811,12 +825,16 @@ binding is accepted before them.
 1. **Workers Paid plan** (Workers & Pages → Plans). The free plan can only mail
    addresses verified in your own Cloudflare account.
 2. **Onboard the sending domain**: Compute → Email Service → Email Sending →
-   *Onboard Domain* → `igt.kylebjordahl.com`. Cloudflare writes and locks its
+   *Onboard Domain* for each sender domain (`igt.fyi`, and the legacy `igt.kylebjordahl.com`). Cloudflare writes and locks its
    own SPF, DKIM, DMARC and `cf-bounce` MX records. Don't also declare them in
    Terraform. Verification usually takes 5–15 minutes.
-3. **Check the senders** match that domain: `ORGANIZER_EMAIL` is
-   `noreply.staging@igt.kylebjordahl.com` (staging) and
-   `noreply@igt.kylebjordahl.com` (production). `PUBLIC_ORIGIN` must be set too:
+3. **Check the senders** match an onboarded domain: `ORGANIZER_EMAIL` is
+   `noreply.staging@igt.fyi` (staging) and `noreply@igt.fyi` (production).
+   Invites sent before the move to `igt.fyi` name
+   `noreply@igt.kylebjordahl.com` as ORGANIZER, so updates and cancellations
+   to them now come from a different organizer address. Keep
+   `igt.kylebjordahl.com` onboarded as a sending domain anyway, so going back
+   is only the `ORGANIZER_EMAIL` change. `PUBLIC_ORIGIN` must be set too:
    verification and unsubscribe links are built from it.
 4. **Deploy staging** and try it: add an email output for your own address,
    confirm the link, claim a task, and check the invite arrives with SPF/DKIM
@@ -833,6 +851,33 @@ verification and invite mail carries a link (and RFC 8058 one-click
 `List-Unsubscribe` headers) to `/api/email/unsubscribe/<token>`. Opting out
 stops everything from every output to that address, in every family, and
 blocks new confirmation requests to it. The page it lands on offers an undo.
+
+**Replies to the organizer** (accepting an invite) are received and dropped.
+Every invite names `ORGANIZER_EMAIL` as ORGANIZER and asks for an RSVP, so
+accepting one makes the recipient's calendar mail a reply to that address;
+with nothing receiving mail there, the reply bounced back to whoever accepted.
+Terraform enables Cloudflare Email Routing on `igt.fyi`
+(`cloudflare_email_routing_dns`, in staging's state since the zone is shared)
+and adds a Drop rule for each environment's organizer address
+(`cloudflare_email_routing_rule.organizer_replies`). Enabling it makes
+Cloudflare write and lock its own MX, SPF and DKIM records on the `igt.fyi`
+apex; it doesn't touch the Email Sending records on `cf-bounce`. There is no
+catch-all, so mail to any other `igt.fyi` address is rejected.
+
+- **Before merging a change that adds these resources** (or a fresh account's
+  first deploy), give the CI API token **Zone · Zone Settings · Edit** and
+  **Zone · Email Routing Rules · Edit** on `igt.fyi` (§1). Without them the
+  "Terraform apply" step fails and the deploy stops there.
+- **Changing an organizer address** means changing its entry in
+  `local.organizer_email` (`infra/terraform/main.tf`) along with
+  `ORGANIZER_EMAIL`, or replies to it are rejected.
+- **The legacy `igt.kylebjordahl.com` address can't get this.** Email Routing
+  needs exclusive control of a zone's apex MX, and `kylebjordahl.com` receives
+  iCloud mail. So accepting an invite sent before the move to `igt.fyi`
+  (step 3), which names `noreply@igt.kylebjordahl.com` as ORGANIZER, still
+  bounces, and going back to that sender would bring the bounces back.
+- Replies are thrown away unread. Recording RSVPs means pointing the rule at
+  the Worker instead (issue #10).
 
 ## Day-to-day flow
 
@@ -859,9 +904,11 @@ blocks new confirmation requests to it. The page it lands on offers an undo.
 ## Verifying a deploy
 
 ```bash
-curl https://staging.igt.kylebjordahl.com/api/health   # → { ok: true, ... }
-curl -sI https://staging.igt.kylebjordahl.com/         # → 302 to /app/
-open https://staging.igt.kylebjordahl.com/app/         # the web client
+curl https://app.staging.igt.fyi/api/health             # → { ok: true, ... }
+open https://app.staging.igt.fyi/                       # the web client
+curl -sI https://www.staging.igt.fyi/                   # → 200, the homepage
+curl https://staging.igt.kylebjordahl.com/api/health    # legacy host: still the API
+curl -sI https://staging.igt.kylebjordahl.com/app/      # → 301 to app.staging.igt.fyi/
 cd apps/api && pnpm wrangler tail --env staging        # live logs
 ```
 
@@ -895,6 +942,15 @@ cd apps/api && pnpm wrangler tail --env staging        # live logs
   the optional `OUTBOUND_ALLOWED_HOSTS` var to a comma-separated list of
   `host` / `host:port` entries — that's the only escape hatch; there is no
   "disable the guard" switch.
+- **The cron fans out per family through the delivery queue.** Each `*/15`
+  tick enqueues one `family-pipeline` message per family onto
+  `DELIVERY_QUEUE`, and the queue consumer runs that family's ingest →
+  read-back → task-gen → mirror pipeline (`runFamilyTick`), so no single
+  invocation carries every family. Queue-consumer CPU defaults to 30 s per
+  invocation; `wrangler.jsonc` sets `limits.cpu_ms` to 300000 (the Workers Paid
+  maximum), which named envs inherit. It is a ceiling, not a charge, and it
+  applies to the Worker's other invocations (HTTP requests) too. Raising it
+  needs **Workers Paid**, which the email and analytics bindings already do.
 - **Outbound email** (magic-link sign-in and email invite outputs) is covered
   in §12.
 - The **web client** is built in CI and served by the same Worker under `/app`

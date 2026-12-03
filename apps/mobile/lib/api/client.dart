@@ -122,22 +122,26 @@ class ApiClient {
     _sessionToken = null;
   }
 
-  /// Delete the signed-in user's own account. Family memberships are kept but
-  /// unlinked, not removed; the server 409s (`last_admin`) if this would leave
-  /// a family with other members and no admin.
+  /// Delete the signed-in user's own account. In a family someone else can
+  /// still log in to, their membership is kept but unlinked; a family nobody
+  /// else can log in to is deleted with the account. The server 409s
+  /// (`last_admin`) if this would leave a family with other members and no
+  /// admin.
   Future<void> deleteMyAccount() async {
     await _dio.delete('/auth/me', options: _auth);
     _sessionToken = null;
   }
 
   /// Whether the signed-in user is currently free to delete their account —
-  /// false while they're the sole admin of a family that has other members.
-  /// Checked before opening the delete-account speedbump so a block shows
-  /// immediately rather than as a toast behind a failed slide attempt.
-  Future<bool> accountDeletable() async {
-    final res = await _dio.get('/auth/me/deletable', options: _auth);
-    return _obj(res)['deletable'] as bool;
-  }
+  /// false while they're the sole admin of a family that has other members —
+  /// and which families the deletion would remove vs. leave in place. Checked
+  /// before opening the delete-account speedbump so a block (or the families
+  /// about to go) shows immediately rather than as a toast behind a failed
+  /// slide attempt.
+  Future<AccountDeletionPlan> accountDeletionPlan() async =>
+      AccountDeletionPlan.fromJson(
+        _obj(await _dio.get('/auth/me/deletable', options: _auth)),
+      );
 
   // --- Login methods (thread multiple identities into one account) --------
 
@@ -392,6 +396,21 @@ class ApiClient {
   );
 
   /// Google OAuth consent URL for connecting a new account.
+  /// Renew an existing Google account's grant with a fresh consent `authCode`.
+  /// 409 `google_account_mismatch` when a different Google account consented.
+  Future<Map<String, dynamic>> reconnectGoogleAccount(
+    String accountId, {
+    required String authCode,
+    required String redirectUri,
+  }) async {
+    final res = await _dio.post(
+      '/accounts/$accountId/reconnect',
+      data: {'authCode': authCode, 'redirectUri': redirectUri},
+      options: _auth,
+    );
+    return _obj(res);
+  }
+
   Future<String> accountGoogleAuthorizeUrl(String redirectUri) async {
     final res = await _dio.post(
       '/accounts/google/authorize-url',
@@ -832,6 +851,31 @@ class ApiClient {
     );
   }
 
+  /// Set one baseline day's hours for that date only — an early pickup on a
+  /// school day, without a calendar event to conflict with. `"HH:MM"` in the
+  /// feed's timezone ([BaselineDay]); replaces any earlier one-off for the day.
+  /// [eventId] is the day's event, or a segment cut from it.
+  Future<void> setBaselineDayHours(
+    String familyId,
+    String eventId, {
+    required String dayStart,
+    required String dayEnd,
+  }) async {
+    await _dio.put(
+      '/families/$familyId/calendar-events/$eventId/day-hours',
+      data: {'dayStart': dayStart, 'dayEnd': dayEnd},
+      options: _auth,
+    );
+  }
+
+  /// Put a baseline day back on its usual hours (drop its one-off).
+  Future<void> resetBaselineDayHours(String familyId, String eventId) async {
+    await _dio.delete(
+      '/families/$familyId/calendar-events/$eventId/day-hours',
+      options: _auth,
+    );
+  }
+
   /// Convert a feed-generated task into a chosen set of types (attendance /
   /// pickup / dropoff). The event's tasks for that dependent become exactly
   /// these types.
@@ -1026,6 +1070,90 @@ class ApiClient {
     );
   }
 
+  // --- Absence email notices ("Email school") --------------------------------
+
+  /// The composed notice for a calendar event (the appointment, the school day
+  /// or one of its trimmed segments), or null when the event has none — not a
+  /// resolved school-day conflict, or no recipients are configured.
+  Future<AbsenceNotice?> getAbsenceNotice(
+    String familyId,
+    String eventId,
+  ) async {
+    final res = await _dio.get(
+      '/families/$familyId/calendar-events/$eventId/absence-notice',
+      options: _auth,
+    );
+    final body = _obj(res);
+    if (body['available'] != true) return null;
+    return AbsenceNotice.fromJson(body);
+  }
+
+  /// Notices still to send (unsent or changed since sent, school day not over).
+  Future<List<AbsenceNotice>> listAbsenceNotices(String familyId) async => [
+    for (final n in _list(
+      await _dio.get('/families/$familyId/absence-notices', options: _auth),
+      'notices',
+    ))
+      AbsenceNotice.fromJson(n as Map<String, dynamic>),
+  ];
+
+  /// Record that this member sent the notice. [gapStamp] is the composition's
+  /// snapshot; the server refuses (409) if the times moved since.
+  Future<void> markAbsenceNoticeSent(
+    String familyId,
+    String eventId, {
+    String? gapStamp,
+  }) async {
+    await _dio.post(
+      '/families/$familyId/calendar-events/$eventId/absence-notice/sent',
+      data: <String, dynamic>{if (gapStamp != null) 'gapStamp': gapStamp},
+      options: _auth,
+    );
+  }
+
+  String _absenceSettingsPath(String familyId, String feedId, String linkId) =>
+      '/families/$familyId/feeds/$feedId/member-links/$linkId/absence-notice-settings';
+
+  Future<AbsenceNoticeSettings> getAbsenceNoticeSettings(
+    String familyId,
+    String feedId,
+    String linkId,
+  ) async {
+    final res = await _dio.get(
+      _absenceSettingsPath(familyId, feedId, linkId),
+      options: _auth,
+    );
+    return AbsenceNoticeSettings.fromJson(
+      _obj(res)['settings'] as Map<String, dynamic>,
+    );
+  }
+
+  Future<AbsenceNoticeSettings> saveAbsenceNoticeSettings(
+    String familyId,
+    String feedId,
+    String linkId, {
+    required List<String> to,
+    required List<String> cc,
+    required String subjectTemplate,
+    required String bodyTemplate,
+    required bool includeReason,
+  }) async {
+    final res = await _dio.put(
+      _absenceSettingsPath(familyId, feedId, linkId),
+      data: <String, dynamic>{
+        'to': to,
+        'cc': cc,
+        'subjectTemplate': subjectTemplate,
+        'bodyTemplate': bodyTemplate,
+        'includeReason': includeReason,
+      },
+      options: _auth,
+    );
+    return AbsenceNoticeSettings.fromJson(
+      _obj(res)['settings'] as Map<String, dynamic>,
+    );
+  }
+
   // --- Unified-calendar events -----------------------------------------------
 
   /// Events on unified calendars (family-wide, or one member's), optionally
@@ -1122,6 +1250,7 @@ class ApiClient {
     String? label,
     required Map<String, dynamic> filters,
     bool padTravelTime = false,
+    String? maskTitle,
   }) async {
     final res = await _dio.post(
       _emailOutputsBase(familyId, memberId),
@@ -1130,6 +1259,7 @@ class ApiClient {
         if (label != null && label.isNotEmpty) 'label': label,
         'filters': filters,
         'padTravelTime': padTravelTime,
+        if (maskTitle != null && maskTitle.isNotEmpty) 'maskTitle': maskTitle,
       },
       options: _auth,
     );
@@ -1144,6 +1274,8 @@ class ApiClient {
     bool clearLabel = false,
     Map<String, dynamic>? filters,
     bool? padTravelTime,
+    String? maskTitle,
+    bool clearMaskTitle = false,
     bool? active,
   }) async {
     final res = await _dio.patch(
@@ -1152,6 +1284,10 @@ class ApiClient {
         if (clearLabel) 'label': null else if (label != null) 'label': label,
         if (filters != null) 'filters': filters,
         if (padTravelTime != null) 'padTravelTime': padTravelTime,
+        if (clearMaskTitle)
+          'maskTitle': null
+        else if (maskTitle != null)
+          'maskTitle': maskTitle,
         if (active != null) 'active': active,
       },
       options: _auth,
@@ -1199,7 +1335,7 @@ class ApiClient {
     String memberId, {
     String? linkId,
     required String scope, // 'this_calendar' | 'all_calendars'
-    required String resultType, // 'transition' | 'attendance'
+    required String resultType, // 'transition' | 'attendance' | 'none'
     String matchField = 'summary',
     String matchOp = 'regex',
     String? matchValue,
@@ -1259,6 +1395,79 @@ class ApiClient {
   ) async {
     await _dio.delete(
       '${_taskRulesBase(familyId, memberId)}/$ruleId',
+      options: _auth,
+    );
+  }
+
+  /// What a task rule catches in the window (default: the past and next 30
+  /// days): `{ from, to, generatesFamilyTasks, matches: [...] }`.
+  Future<Map<String, dynamic>> getTaskRuleMatches(
+    String familyId,
+    String memberId,
+    String ruleId,
+  ) async => _obj(
+    await _dio.get(
+      '${_taskRulesBase(familyId, memberId)}/$ruleId/matches',
+      options: _auth,
+    ),
+  );
+
+  /// Dry-run an unsaved rule: `{ from, to, matches: [...] }`. [ruleId] names
+  /// the rule being edited (the draft takes its place); without it the draft is
+  /// a new rule at [position] (appended when null).
+  Future<Map<String, dynamic>> previewTaskRule(
+    String familyId,
+    String memberId, {
+    String? ruleId,
+    String? linkId,
+    required String scope,
+    required String resultType,
+    required String matchValue,
+    String matchField = 'summary',
+    String matchOp = 'regex',
+    int? position,
+  }) async => _obj(
+    await _dio.post(
+      '${_taskRulesBase(familyId, memberId)}/preview',
+      data: {
+        if (ruleId != null) 'ruleId': ruleId,
+        'rule': {
+          if (linkId != null) 'linkId': linkId,
+          'scope': scope,
+          'resultType': resultType,
+          'matchField': matchField,
+          'matchOp': matchOp,
+          'matchValue': matchValue,
+          if (position != null) 'position': position,
+        },
+      },
+      options: _auth,
+    ),
+  );
+
+  /// Omit one calendar event from a task rule (a one-off exception).
+  Future<void> omitTaskRuleEvent(
+    String familyId,
+    String memberId,
+    String ruleId,
+    String calendarEventId,
+  ) async {
+    await _dio.post(
+      '${_taskRulesBase(familyId, memberId)}/$ruleId/exceptions',
+      data: {'calendarEventId': calendarEventId},
+      options: _auth,
+    );
+  }
+
+  /// Put an omitted event back under its task rule.
+  Future<void> restoreTaskRuleEvent(
+    String familyId,
+    String memberId,
+    String ruleId,
+    String calendarEventId,
+  ) async {
+    await _dio.delete(
+      '${_taskRulesBase(familyId, memberId)}/$ruleId/exceptions/$calendarEventId',
       options: _auth,
     );
   }
@@ -1348,6 +1557,77 @@ class ApiClient {
     );
   }
 
+  /// The tasks an assignment rule's filters match in the past and next 30
+  /// days: `{ from, to, matches: [...] }`.
+  Future<Map<String, dynamic>> getAssignmentRuleMatches(
+    String familyId,
+    String ruleId,
+  ) async => _obj(
+    await _dio.get(
+      '${_assignmentRulesBase(familyId)}/$ruleId/matches',
+      options: _auth,
+    ),
+  );
+
+  /// Dry-run an unsaved assignment rule: `{ from, to, matches: [...] }`.
+  /// [ruleId] names the rule being edited (the draft takes its place);
+  /// without it the draft is appended, as a create would be.
+  Future<Map<String, dynamic>> previewAssignmentRule(
+    String familyId, {
+    String? ruleId,
+    required String ownerMemberId,
+    String? aboutMemberId,
+    String? linkId,
+    String? taskType,
+    int weekdayMask = 0,
+    int cadenceWeeks = 1,
+    int? anchorDate,
+  }) async => _obj(
+    await _dio.post(
+      '${_assignmentRulesBase(familyId)}/preview',
+      data: {
+        if (ruleId != null) 'ruleId': ruleId,
+        'rule': {
+          'ownerMemberId': ownerMemberId,
+          if (aboutMemberId != null) 'aboutMemberId': aboutMemberId,
+          if (linkId != null) 'linkId': linkId,
+          if (taskType != null) 'taskType': taskType,
+          'weekdayMask': weekdayMask,
+          'cadenceWeeks': cadenceWeeks,
+          if (anchorDate != null) 'anchorDate': anchorDate,
+        },
+      },
+      options: _auth,
+    ),
+  );
+
+  /// Omit one event's [taskType] task from an assignment rule (a one-off).
+  Future<void> omitAssignmentRuleTask(
+    String familyId,
+    String ruleId,
+    String calendarEventId,
+    String taskType,
+  ) async {
+    await _dio.post(
+      '${_assignmentRulesBase(familyId)}/$ruleId/exceptions',
+      data: {'calendarEventId': calendarEventId, 'taskType': taskType},
+      options: _auth,
+    );
+  }
+
+  /// Put an omitted task back under its assignment rule.
+  Future<void> restoreAssignmentRuleTask(
+    String familyId,
+    String ruleId,
+    String calendarEventId,
+    String taskType,
+  ) async {
+    await _dio.delete(
+      '${_assignmentRulesBase(familyId)}/$ruleId/exceptions/$calendarEventId/$taskType',
+      options: _auth,
+    );
+  }
+
   Future<void> reorderAssignmentRules(
     String familyId,
     List<String> ruleIds,
@@ -1423,6 +1703,22 @@ class ApiClient {
   Future<int> fetchBadgeCount() async {
     final res = await _dio.get('/notifications/badge', options: _auth);
     return (_obj(res)['count'] as num?)?.toInt() ?? 0;
+  }
+
+  /// Notification switches beyond the digests (`reauthAlerts`: push when a
+  /// calendar account needs reconnecting).
+  Future<bool> fetchReauthAlertsEnabled() async {
+    final res = await _dio.get('/notifications/settings', options: _auth);
+    final settings = _obj(res)['settings'] as Map<String, dynamic>?;
+    return settings?['reauthAlerts'] as bool? ?? true;
+  }
+
+  Future<void> setReauthAlertsEnabled(bool enabled) async {
+    await _dio.patch(
+      '/notifications/settings',
+      data: {'reauthAlerts': enabled},
+      options: _auth,
+    );
   }
 
   Future<List<dynamic>> listNotificationSchedules() async => _list(

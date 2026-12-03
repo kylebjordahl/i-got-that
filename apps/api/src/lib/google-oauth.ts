@@ -76,6 +76,25 @@ export interface GoogleTokens {
   refreshToken?: string;
   /** OpenID Connect id_token (present only when identity scopes were granted). */
   idToken?: string;
+  /**
+   * The scopes Google actually granted — Google's consent screen lets the
+   * person untick individual permissions, so this can be narrower than what
+   * was asked for. Null when the response didn't say.
+   */
+  scopes: string[] | null;
+}
+
+/**
+ * The calendar scopes (from `SCOPE`) a grant is missing. A grant without them
+ * still refreshes fine and so looks connected, then fails every read it can't
+ * do — a busy feed without `calendar.freebusy` 403s on each sync — so a
+ * connect refuses it instead of storing it. Empty when nothing is missing, or
+ * when Google didn't report the granted scopes (nothing to check against).
+ */
+export function missingGoogleScopes(tokens: Pick<GoogleTokens, 'scopes'>): string[] {
+  if (!tokens.scopes) return [];
+  const granted = new Set(tokens.scopes);
+  return SCOPE.split(' ').filter((s) => !granted.has(s));
 }
 
 /** The identity claims we read out of a Google id_token. */
@@ -136,12 +155,33 @@ export async function exchangeGoogleCode(
     access_token: string;
     refresh_token?: string;
     id_token?: string;
+    scope?: string;
   };
   return {
     accessToken: json.access_token,
     refreshToken: json.refresh_token,
     idToken: json.id_token,
+    scopes: json.scope ? json.scope.split(' ').filter(Boolean) : null,
   };
+}
+
+/** A refresh-token exchange Google refused; `code` is its OAuth error code. */
+export class GoogleTokenRefreshError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+
+  /**
+   * `invalid_grant`: the refresh token expired (7 days for a "Testing" consent
+   * screen) or was revoked. Nothing but a fresh consent brings it back.
+   */
+  get needsReauth(): boolean {
+    return this.code === 'invalid_grant';
+  }
 }
 
 export async function refreshGoogleAccessToken(
@@ -162,7 +202,14 @@ export async function refreshGoogleAccessToken(
     body,
   });
   if (!res.ok) {
-    throw new Error(`google token refresh failed: ${res.status} ${await res.text().catch(() => '')}`);
+    const text = await res.text().catch(() => '');
+    let code: string | undefined;
+    try {
+      code = (JSON.parse(text) as { error?: string }).error;
+    } catch {
+      // Not JSON; no code to report.
+    }
+    throw new GoogleTokenRefreshError(`google token refresh failed: ${res.status} ${text}`, res.status, code);
   }
   const json = (await res.json()) as { access_token: string };
   return json.access_token;
