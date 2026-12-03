@@ -1001,6 +1001,16 @@ Workflows that mint a token need `permissions: id-token: write`, must run their
 probe job in the GitHub Environment named by `GITHUB_OIDC_ENVIRONMENT`, and
 request audience `igt-smoke-<env>`.
 
+The smoke suite itself is the Nx project `apps/smoke` (Playwright, see its
+[README](../apps/smoke/README.md)); run it with `pnpm nx run @igt/smoke:smoke`
+and `SMOKE_*` env vars. It is not a `test` target, so `run-many -t test` never
+hits a live environment. **Where the job lives matters:** the token's
+`job_workflow_ref` is the workflow file that *defines the job*, so the job that
+runs the suite must be in a trusted workflow file (`deploy.yml`,
+`prod-check.yml`), not in a separate reusable smoke workflow, unless that file
+is added to `GITHUB_OIDC_WORKFLOW_REFS`. Without OIDC (or without
+`SMOKE_USER_ID`) the authenticated specs skip and the rest still run.
+
 **Manual step per env: create the smoke account and set `SMOKE_USER_ID`.**
 Until you do, `POST /api/auth/smoke-session` returns 404 (OIDC-authenticated
 `/ops` calls work regardless).
