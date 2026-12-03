@@ -1,6 +1,11 @@
 import { createMiddleware } from 'hono/factory';
 import type { HonoEnv } from '../env.js';
 import { sha256hex } from '../lib/crypto.js';
+import {
+  bearerToken,
+  githubOidcConfig,
+  verifyGithubOidcToken,
+} from '../lib/github-oidc.js';
 
 /**
  * Gate for the cross-tenant `/ops` dashboard. Deliberately separate from
@@ -12,15 +17,42 @@ import { sha256hex } from '../lib/crypto.js';
  *
  * `OPS_DASHBOARD_PASSWORD` unset ⇒ no candidate can match ⇒ always 401
  * (fails closed rather than needing its own "not configured" branch).
+ *
+ * Alternative credential for CI probes: `Authorization: Bearer <GitHub Actions
+ * OIDC JWT>`, accepted only when the `GITHUB_OIDC_*` policy is fully
+ * configured and the token verifies against it (`lib/github-oidc.ts`). A
+ * Bearer header never falls through to the password path, and the password
+ * path is unchanged.
  */
 export const opsAuthMiddleware = createMiddleware<HonoEnv>(async (c, next) => {
   const unauthorized = () =>
     c.text('unauthorized', 401, { 'WWW-Authenticate': 'Basic realm="ops"' });
 
+  const header = c.req.header('Authorization');
+
+  const jwt = bearerToken(header);
+  if (jwt) {
+    const config = githubOidcConfig(c.env);
+    if (!config) return unauthorized();
+    try {
+      await verifyGithubOidcToken(jwt, config);
+    } catch (err) {
+      console.warn(
+        JSON.stringify({
+          event: 'ops_oidc_auth',
+          outcome: 'denied',
+          reason: err instanceof Error ? err.message : 'error',
+        }),
+      );
+      return unauthorized();
+    }
+    await next();
+    return;
+  }
+
   const expected = c.env.OPS_DASHBOARD_PASSWORD;
   if (!expected) return unauthorized();
 
-  const header = c.req.header('Authorization');
   if (!header?.startsWith('Basic ')) return unauthorized();
 
   let password: string;

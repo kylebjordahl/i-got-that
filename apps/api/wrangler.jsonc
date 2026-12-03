@@ -168,6 +168,21 @@
                 // CF_ANALYTICS_API_TOKEN are secrets (docs/DEPLOYMENT.md § Request
                 // telemetry); without them /ops/requests reports "not configured".
                 "OPS_ANALYTICS_DATASET": "igt_ops_staging",
+                // GitHub Actions OIDC trust for CI probes (lib/github-oidc.ts,
+                // docs/AUTH.md § Probe auth). All four must be non-empty or OIDC
+                // auth is off. WORKFLOW_REFS entries are
+                // `<owner/repo>/.github/workflows/<file>@<ref>`; a trailing `*` on
+                // the ref matches a prefix (release tags). Least privilege per env:
+                // staging trusts only the main-branch staging deploy; production only
+                // release-tag deploys + prod-check. Changing which workflows are
+                // trusted is a var change + deploy.
+                "GITHUB_OIDC_AUDIENCE": "igt-smoke-staging",
+                "GITHUB_OIDC_REPOSITORY_ID": "1283609185",
+                "GITHUB_OIDC_ENVIRONMENT": "staging",
+                "GITHUB_OIDC_WORKFLOW_REFS": "kylebjordahl/i-got-that/.github/workflows/deploy.yml@refs/heads/main,kylebjordahl/i-got-that/.github/workflows/deploy-staging.yml@refs/heads/main",
+                // users.id of the synthetic smoke account (created by hand, see
+                // docs/DEPLOYMENT.md § Smoke probes). Empty => /api/auth/smoke-session 404s.
+                "SMOKE_USER_ID": "",
             },
             // Each host routes to this Worker (custom_domain provisions DNS + cert;
             // the zone must be on Cloudflare). The Worker picks what to serve from
@@ -256,6 +271,21 @@
                 // CF_ANALYTICS_API_TOKEN are secrets (docs/DEPLOYMENT.md § Request
                 // telemetry); without them /ops/requests reports "not configured".
                 "OPS_ANALYTICS_DATASET": "igt_ops_prod",
+                // GitHub Actions OIDC trust for CI probes (lib/github-oidc.ts,
+                // docs/AUTH.md § Probe auth). All four must be non-empty or OIDC
+                // auth is off. WORKFLOW_REFS entries are
+                // `<owner/repo>/.github/workflows/<file>@<ref>`; a trailing `*` on
+                // the ref matches a prefix (release tags). Least privilege per env:
+                // staging trusts only the main-branch staging deploy; production only
+                // release-tag deploys + prod-check. Changing which workflows are
+                // trusted is a var change + deploy.
+                "GITHUB_OIDC_AUDIENCE": "igt-smoke-production",
+                "GITHUB_OIDC_REPOSITORY_ID": "1283609185",
+                "GITHUB_OIDC_ENVIRONMENT": "production",
+                "GITHUB_OIDC_WORKFLOW_REFS": "kylebjordahl/i-got-that/.github/workflows/deploy.yml@refs/tags/v*,kylebjordahl/i-got-that/.github/workflows/deploy-production.yml@refs/tags/v*,kylebjordahl/i-got-that/.github/workflows/prod-check.yml@refs/heads/main,kylebjordahl/i-got-that/.github/workflows/prod-check.yml@refs/tags/v*",
+                // users.id of the synthetic smoke account (created by hand, see
+                // docs/DEPLOYMENT.md § Smoke probes). Empty => /api/auth/smoke-session 404s.
+                "SMOKE_USER_ID": "",
             },
             // Mirrors staging (see §7 of docs/DEPLOYMENT.md), plus the igt.fyi apex
             // as an alias that 301s to www. The legacy host stays forever (old app

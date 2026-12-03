@@ -1,6 +1,6 @@
 # Authentication
 
-Three login methods feed the same session model (a `sessions` row → bearer
+Three login methods (plus a CI-only probe path, see [Probe auth](#probe-auth-github-actions-oidc)) feed the same session model (a `sessions` row → bearer
 token): magic link, Sign in with Apple, and Sign in with Google.
 
 ## Linking login methods (one user, many identities)
@@ -572,6 +572,110 @@ uses a small server-side bounce instead of a manual copy/paste:
   Keep all of those plus `wrangler.jsonc` in sync per flavor. A mismatch has no
   error path: the Worker redirects to a scheme nothing is listening for, and
   the user is left on a blank browser sheet.
+
+## Probe auth (GitHub Actions OIDC)
+
+CI probes (the post-deploy smoke suite, the production health check, the
+canary gate) authenticate with a short-lived **GitHub Actions OIDC token**
+instead of a shared secret. No private key or password for this exists
+anywhere; the Worker holds only a non-secret trust policy.
+
+The workflow requests a token with `permissions: id-token: write` and the
+audience `igt-smoke-<env>`. The Worker (`lib/github-oidc.ts`) accepts it in
+two places, and nowhere else:
+
+1. `Authorization: Bearer <jwt>` on `/ops/*`, as an alternative to the ops
+   password (`middleware/ops-auth.ts`). The password path is untouched, and a
+   Bearer header never falls back to it.
+2. `POST /api/auth/smoke-session` (Bearer jwt) returns an ordinary session for
+   the single user in `SMOKE_USER_ID`, valid 15 minutes. `SMOKE_USER_ID` empty
+   => 404. Any verification failure => a bare `401 {"error":"unauthorized"}`;
+   the reason is logged, never returned. Each call logs one JSON line
+   (`event: "smoke_session"`, `outcome: "issued" | "denied"`).
+
+### What is verified
+
+RS256 only (any other `alg`, including `none` and `HS*`, is rejected before a
+key is looked up). The signing key is picked by `kid` from
+`https://token.actions.githubusercontent.com/.well-known/jwks`, cached in
+memory and the Cache API for 1 hour. An unknown `kid` refetches the JWKS, but
+network fetches are throttled to one per minute per isolate. Then, all of:
+
+| Claim | Must equal (var) |
+|---|---|
+| `iss` | `https://token.actions.githubusercontent.com` |
+| `aud` | `GITHUB_OIDC_AUDIENCE` (`igt-smoke-staging` / `igt-smoke-production`) |
+| `exp`, `iat`, `nbf` | present/valid, 60 s clock skew |
+| `repository_id` | `GITHUB_OIDC_REPOSITORY_ID` (`1283609185`; the id, not the name, so a renamed or recreated repo can't inherit trust) |
+| `environment` | `GITHUB_OIDC_ENVIRONMENT` (the GitHub Environment the job ran in) |
+| `job_workflow_ref` | one of `GITHUB_OIDC_WORKFLOW_REFS` |
+
+All four `GITHUB_OIDC_*` vars must be non-empty or OIDC auth is **disabled**
+(fail closed); so is an empty `GITHUB_OIDC_WORKFLOW_REFS` after malformed
+entries are dropped.
+
+### The `job_workflow_ref` rule
+
+`job_workflow_ref` is `owner/repo/.github/workflows/<file>@<ref>` and names
+the workflow file that *contains the running job*. For a reusable workflow
+that is the **called** file, not the caller, and `<ref>` is the ref that file
+was loaded at: `refs/heads/main` for branch-triggered runs, `refs/tags/v1.2.3`
+for a production deploy triggered by a release tag.
+
+`GITHUB_OIDC_WORKFLOW_REFS` is a comma-separated list of entries in exactly
+that shape. Matching is exact string equality, except that an entry may end in
+a single `*` **in the ref part only**, meaning a prefix match (`...@refs/tags/v*`).
+An entry with a `*` anywhere else (or no `@ref`) is ignored, so a typo narrows
+trust rather than widening it. Policy is least-privilege per environment,
+matching how the workflows actually run:
+
+- **staging**: `deploy.yml@refs/heads/main` and `deploy-staging.yml@refs/heads/main`
+  (the staging deploy runs from `deploy-staging.yml` on main and calls
+  `deploy.yml`). Nothing else: no tags, no production workflows.
+- **production**: `deploy.yml@refs/tags/v*` and `deploy-production.yml@refs/tags/v*`
+  (a release deploy runs from a release tag), plus `prod-check.yml@refs/heads/main`
+  (the scheduled check) and `prod-check.yml@refs/tags/v*` (the check called by
+  the production deploy). The deploy workflows are not trusted from main, and
+  `deploy-staging.yml` is not trusted at all.
+
+If a new workflow needs probe access, add its file and ref here.
+
+### Threat model
+
+- **A fork or another repo**: fails `repository_id` and the repo path inside
+  `job_workflow_ref`.
+- **A pull request or other branch in this repo**: its `job_workflow_ref`
+  carries a different ref, and `environment` requires a job that was allowed to
+  enter the protected GitHub Environment. Run the probe jobs only in that
+  Environment, and keep its branch/tag deployment rules limited to `main` and
+  `v*`.
+- **A stolen token**: it is only valid for the audience of one env (a staging
+  token is useless on production), for minutes, and grants only what the two
+  endpoints above allow. Smoke-session authority is one synthetic account;
+  keep that account low-value (a throwaway family with no real calendar
+  credentials).
+- **Anyone with write access to the repo** can push a `v*` tag or edit
+  `main`, and so can run an allowed workflow. OIDC doesn't change that trust
+  boundary; the Environment's protection rules are the control on it.
+- **Forged or downgraded tokens** (`alg: none`, HS256 with the public key as
+  secret, unknown `kid`): rejected by the RS256-only check and the JWKS
+  lookup. An attacker spamming unknown `kid`s cannot cause more than one JWKS
+  fetch a minute per isolate.
+- **JWKS outage**: fails closed. Already-cached keys keep working for up to an
+  hour.
+
+### Rotating trust
+
+- **GitHub rotates its signing keys**: nothing to do; keys are selected by
+  `kid` and refetched when an unknown one appears.
+- **Change which workflows/refs are trusted**: edit
+  `GITHUB_OIDC_WORKFLOW_REFS` in `apps/api/wrangler.jsonc` and deploy.
+- **Revoke probe access immediately**: set `SMOKE_USER_ID` to `""` (disables
+  the session endpoint) and/or blank any `GITHUB_OIDC_*` var (disables OIDC
+  everywhere), then deploy. Sessions already minted expire within 15 minutes;
+  delete the smoke user's `sessions` rows to cut them sooner.
+- **Rename/recreate the repo**: update `GITHUB_OIDC_REPOSITORY_ID` and the
+  repo path in the workflow refs.
 
 ## Onboarding a caretaker
 Add caretakers with the **invite/share-link** flow (see the Family tab): an

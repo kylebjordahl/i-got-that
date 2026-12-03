@@ -620,13 +620,17 @@ export async function deleteUserAccount(
 }
 
 /** Create a session for a user; returns the raw session token. */
-export async function createSession(db: Db, userId: string): Promise<string> {
+export async function createSession(
+  db: Db,
+  userId: string,
+  ttlMs: number = SESSION_TTL_MS,
+): Promise<string> {
   const rawToken = randomToken();
   const tokenHash = await sha256hex(rawToken);
   await db.insert(sessions).values({
     userId,
     tokenHash,
-    expiresAt: new Date(Date.now() + SESSION_TTL_MS),
+    expiresAt: new Date(Date.now() + ttlMs),
   });
   return rawToken;
 }

@@ -1,4 +1,4 @@
-import { getDb } from '@igt/db';
+import { eq, getDb, users } from '@igt/db';
 import {
   AppleSignInInput,
   GoogleSignInInput,
@@ -11,6 +11,7 @@ import type { HonoEnv } from '../env.js';
 import { verifyAppleIdentityToken, verifyAppleNotificationToken } from '../lib/apple.js';
 import { randomToken, sha256hex } from '../lib/crypto.js';
 import { connectGoogleAccount, GoogleAccountMismatchError } from '../lib/google-account.js';
+import { bearerToken, githubOidcConfig, verifyGithubOidcToken } from '../lib/github-oidc.js';
 import { verifyGoogleIdentityToken } from '../lib/google-identity.js';
 import { buildKekKeySet } from '../lib/secrets.js';
 import {
@@ -245,6 +246,59 @@ authRoutes.post('/apple', async (c) => {
   setSessionCookie(c, token);
   return c.json({
     sessionToken: token,
+    user: { id: user.id, username: user.username, displayName: user.displayName },
+  });
+});
+
+/** Lifetime of a session minted for the CI smoke probe. */
+const SMOKE_SESSION_TTL_MS = 15 * 60 * 1000;
+
+/**
+ * CI smoke probe login. The caller presents a GitHub Actions OIDC JWT (bearer);
+ * if it satisfies the `GITHUB_OIDC_*` policy we mint an ordinary session
+ * (15-minute TTL) for the single account named by `SMOKE_USER_ID`, and for no
+ * one else (the body is ignored; there is no way to pick a user). `SMOKE_USER_ID`
+ * unset/empty => 404 (feature off). Every verification failure is the same bare
+ * 401; the reason goes to the log only. One structured log line per call.
+ */
+authRoutes.post('/smoke-session', async (c) => {
+  const smokeUserId = c.env.SMOKE_USER_ID?.trim();
+  if (!smokeUserId) return c.json({ error: 'not_found' }, 404);
+
+  const log = (outcome: 'issued' | 'denied', fields: Record<string, unknown>) =>
+    console.log(JSON.stringify({ event: 'smoke_session', outcome, ...fields }));
+  const deny = (reason: string) => {
+    log('denied', { reason });
+    return c.json({ error: 'unauthorized' }, 401);
+  };
+
+  const jwt = bearerToken(c.req.header('Authorization'));
+  if (!jwt) return deny('no_bearer');
+  const config = githubOidcConfig(c.env);
+  if (!config) return deny('oidc_disabled');
+
+  let claims;
+  try {
+    claims = await verifyGithubOidcToken(jwt, config);
+  } catch (err) {
+    return deny(err instanceof Error ? err.message : 'error');
+  }
+
+  const db = getDb(c.env.DB);
+  const user = (await db.select().from(users).where(eq(users.id, smokeUserId)).limit(1))[0];
+  if (!user) return deny('smoke_user_missing');
+
+  const token = await createSession(db, user.id, SMOKE_SESSION_TTL_MS);
+  log('issued', {
+    userId: user.id,
+    environment: claims.environment,
+    workflowRef: claims.jobWorkflowRef,
+    runId: claims.runId,
+    sha: claims.sha,
+  });
+  return c.json({
+    sessionToken: token,
+    expiresAt: new Date(Date.now() + SMOKE_SESSION_TTL_MS).toISOString(),
     user: { id: user.id, username: user.username, displayName: user.displayName },
   });
 });
