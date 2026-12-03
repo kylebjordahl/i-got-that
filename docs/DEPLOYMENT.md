@@ -947,7 +947,7 @@ no shared secret to provision. The trust policy is non-secret vars in
 | `GITHUB_OIDC_AUDIENCE` | `igt-smoke-staging` | `igt-smoke-production` |
 | `GITHUB_OIDC_ENVIRONMENT` | `staging` | `production` |
 | `GITHUB_OIDC_REPOSITORY_ID` | `1283609185` | `1283609185` |
-| `GITHUB_OIDC_WORKFLOW_REFS` | allowed workflow files + refs | same |
+| `GITHUB_OIDC_WORKFLOW_REFS` | `deploy.yml`, `deploy-staging.yml` @ main | `deploy.yml`, `deploy-production.yml` @ `v*` tags; `prod-check.yml` @ main and `v*` tags |
 | `SMOKE_USER_ID` | `""` until step below | `""` until step below |
 
 Workflows that mint a token need `permissions: id-token: write`, must run their

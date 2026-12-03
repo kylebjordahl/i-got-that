@@ -626,11 +626,17 @@ for a production deploy triggered by a release tag.
 that shape. Matching is exact string equality, except that an entry may end in
 a single `*` **in the ref part only**, meaning a prefix match (`...@refs/tags/v*`).
 An entry with a `*` anywhere else (or no `@ref`) is ignored, so a typo narrows
-trust rather than widening it. Current policy, both envs:
+trust rather than widening it. Policy is least-privilege per environment,
+matching how the workflows actually run:
 
-- `deploy.yml`, `deploy-staging.yml`, `deploy-production.yml`, `prod-check.yml`
-  at `@refs/heads/main`
-- `deploy.yml`, `deploy-production.yml` at `@refs/tags/v*` (release deploys)
+- **staging**: `deploy.yml@refs/heads/main` and `deploy-staging.yml@refs/heads/main`
+  (the staging deploy runs from `deploy-staging.yml` on main and calls
+  `deploy.yml`). Nothing else: no tags, no production workflows.
+- **production**: `deploy.yml@refs/tags/v*` and `deploy-production.yml@refs/tags/v*`
+  (a release deploy runs from a release tag), plus `prod-check.yml@refs/heads/main`
+  (the scheduled check) and `prod-check.yml@refs/tags/v*` (the check called by
+  the production deploy). The deploy workflows are not trusted from main, and
+  `deploy-staging.yml` is not trusted at all.
 
 If a new workflow needs probe access, add its file and ref here.
 
