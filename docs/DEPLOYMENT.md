@@ -917,6 +917,17 @@ cd apps/api && pnpm wrangler tail --env staging        # live logs
 - **Migrations** are applied by `wrangler d1 migrations apply` against the
   `d1_migrations` table — additive and idempotent. Generate new ones with
   `pnpm db:generate` (Drizzle) and commit `libs/db/migrations/*`.
+- **Migrations must be backward compatible with the previous release
+  (expand/contract).** The pipeline applies migrations before deploying, and
+  never rolls them back, so during a canary ramp and after a rollback the
+  *previous* release's code runs against the *new* schema. Add columns/tables
+  (nullable or defaulted) in one release; drop, rename or tighten them only in a
+  later release, after nothing deployed reads or writes them. The CI job
+  `Schema compat (previous release)` runs the latest release tag's API tests
+  (`vitest run --root apps/api`) against HEAD's `libs/db/migrations` and fails
+  the PR if a migration breaks them. It picks the tag with
+  `git describe --tags` (published releases only; skipped with a notice if there
+  is none).
 - **Resetting staging data (destructive)** — the external-accounts + input/output
   feeds change (#26) is a breaking data-model reset with no clean migration (no
   real customers yet). The migration history is squashed to a single baseline. To
