@@ -72,8 +72,10 @@ resource "cloudflare_queue" "delivery_dlq" {
 resource "cloudflare_email_routing_dns" "igt_fyi" {
   count = var.environment == "staging" ? 1 : 0
 
+  # No `name`: it is only for enabling a subdomain, and the API rejects the
+  # zone's own domain there ("must be a subdomains of igt.fyi"). Left out,
+  # routing is enabled on the apex.
   zone_id = var.cloudflare_igt_fyi_zone_id
-  name    = "igt.fyi"
 }
 
 locals {
