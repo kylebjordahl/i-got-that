@@ -29,6 +29,9 @@ jobs:
       - uses: ./.github/actions/pnpm-install
       - name: Typecheck
         run: pnpm nx run-many -t typecheck --projects=tag:language:typescript
+      # Dependency-free helper scripts under tools/ (Node's built-in runner).
+      - name: Tools tests
+        run: node --test "tools/**/*.test.mjs"
       # Integration tests run inside workerd via @cloudflare/vitest-pool-workers
       # (real D1/KV/Queue bindings) — no live Cloudflare account needed.
       - name: Unit + integration tests
