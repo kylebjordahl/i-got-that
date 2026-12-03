@@ -287,9 +287,8 @@ paths in particular).
   than dropping it. CI enforces it: the `Schema compat (previous release)` job
   (`tools/schema-compat-prepare.sh`) runs the latest release tag's API tests
   against HEAD's `libs/db/migrations`. If it fails, split the migration into
-  expand + contract across releases; don't edit the job. It tests the code at
-  the tag, so it can't see a new column the old code never inserts into a
-  NOT NULL-without-default; just don't add those.
+  expand + contract across releases; don't edit the job. Only what the old
+  tests exercise is covered, so review migrations with the rule in mind too.
 - **`tasksBuiltHash` is a *skip* stamp, so anything that removes an event's
   tasks behind task-gen's back has to clear it.** Task-gen's dirty query is
   `maskedAt IS NULL AND tasksBuiltHash != contentHash`, so an event whose
