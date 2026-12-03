@@ -1,6 +1,7 @@
 import {
   and,
   eq,
+  families,
   familyMemberFeeds,
   familyMembers,
   feeds,
@@ -509,6 +510,13 @@ export async function runFamilyTick(
   console.log(`family ${familyId} tick start (version ${version})`);
   try {
     const result = await runFamilyStages(env, familyId, now);
+    // Liveness for `GET /ops/health`: stamped whether or not a stage failed
+    // (a failed stage is the stage's problem; a tick that never runs is this).
+    await db
+      .update(families)
+      .set({ lastTickAt: new Date() })
+      .where(eq(families.id, familyId))
+      .catch((err) => console.error(`stamping last tick for family ${familyId} failed`, err));
     console.log(
       `family ${familyId} tick end (version ${version}, failedStages: ${result.failedStages.join(',') || 'none'})`,
     );
