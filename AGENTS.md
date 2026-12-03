@@ -275,6 +275,20 @@ paths in particular).
   actions), so `DROP TABLE tasks` would cascade every `claimed_task` calendar
   event — and its `travel_time_override_min` — out of the database. Any future
   migration that wants to rebuild a table with children has the same problem.
+- **Migrations must be expand/contract: the previous release's code has to run
+  on the new schema.** Migrations apply *before* the Worker deploys and are
+  never rolled back, so during a canary ramp (old and new versions both live) and
+  after a rollback the old code runs against the new schema. A migration that
+  breaks that is a production outage. So: **expand** in one release (add
+  nullable/defaulted columns and new tables; never drop, rename or tighten what
+  the live code reads or writes), ship the code that stops using the old shape,
+  and only **contract** (drop/rename/NOT NULL) in a *later* release, once no
+  deployed version uses it. This is why migration 0019 empties a column rather
+  than dropping it. CI enforces it: the `Schema compat (previous release)` job
+  (`tools/schema-compat-prepare.sh`) runs the latest release tag's API tests
+  against HEAD's `libs/db/migrations`. If it fails, split the migration into
+  expand + contract across releases; don't edit the job. Only what the old
+  tests exercise is covered, so review migrations with the rule in mind too.
 - **`tasksBuiltHash` is a *skip* stamp, so anything that removes an event's
   tasks behind task-gen's back has to clear it.** Task-gen's dirty query is
   `maskedAt IS NULL AND tasksBuiltHash != contentHash`, so an event whose
