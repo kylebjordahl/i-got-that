@@ -1,9 +1,9 @@
 import { createExecutionContext, env, waitOnExecutionContext } from 'cloudflare:test';
 import { eq, families, feeds, getDb, memberCalendars } from '@igt/db';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import app from '../src/index.js';
 import { runFamilyTick } from '../src/services/pipeline.js';
-import { call, setupFamily } from './helpers.js';
+import { login, setupFamily } from './helpers.js';
 
 const MIN = 60 * 1000;
 
@@ -15,12 +15,28 @@ type Health = {
   checks: Record<CheckName, { ok: boolean; severity: string; value: any; threshold: unknown }>;
 };
 
-const auth = (): RequestInit => ({
-  headers: { Authorization: 'Basic ' + btoa('ops:' + env.OPS_DASHBOARD_PASSWORD) },
+// The operator session; requests run with OPS_OPERATOR_USER_IDS naming them.
+const operator = { token: '', userId: '' };
+beforeAll(async () => {
+  Object.assign(operator, await login('ops-health-operator@test.dev'));
 });
 
+async function opsFetch(
+  path: string,
+  init: RequestInit = { headers: { Authorization: `Bearer ${operator.token}` } },
+) {
+  const ctx = createExecutionContext();
+  const res = await app.fetch(
+    new Request(`https://api.test${path}`, init),
+    { ...env, OPS_OPERATOR_USER_IDS: operator.userId },
+    ctx,
+  );
+  await waitOnExecutionContext(ctx);
+  return res;
+}
+
 async function health(): Promise<Health> {
-  const res = await call('/ops/health', auth());
+  const res = await opsFetch('/ops/health');
   expect(res.status).toBe(200);
   return (await res.json()) as Health;
 }
@@ -73,7 +89,7 @@ describe('GET /ops/health', () => {
   });
 
   it('requires ops auth', async () => {
-    expect((await call('/ops/health')).status).toBe(401);
+    expect((await opsFetch('/ops/health', {})).status).toBe(401);
   });
 
   it('is healthy with recent ticks, and with nothing to observe', async () => {
@@ -174,8 +190,8 @@ describe('GET /ops/health', () => {
   it('fails critically when the KEK is unusable, still with HTTP 200', async () => {
     const ctx = createExecutionContext();
     const res = await app.fetch(
-      new Request('https://api.test/ops/health', auth()),
-      { ...env, KEK_V1: 'not-a-32-byte-key' },
+      new Request('https://api.test/ops/health', { headers: { Authorization: `Bearer ${operator.token}` } }),
+      { ...env, OPS_OPERATOR_USER_IDS: operator.userId, KEK_V1: 'not-a-32-byte-key' },
       ctx,
     );
     await waitOnExecutionContext(ctx);

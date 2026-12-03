@@ -179,7 +179,7 @@ app.get('/me', authMiddleware, async (c) => {
 // /families/:familyId/feeds (mounted inside familyRoutes).
 app.route('/families', familyRoutes);
 
-// Cross-tenant operator dashboard — gated by its own Basic-auth middleware,
+// Cross-tenant operator dashboard — gated by its own operator-session/OIDC middleware,
 // not a family session (see routes/ops.ts).
 app.route('/ops', opsRoutes);
 

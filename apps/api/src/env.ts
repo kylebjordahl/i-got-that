@@ -179,12 +179,11 @@ export interface Bindings {
      */
     APPLE_APP_ID_PREFIX?: string;
     /**
-     * Shared password for the cross-tenant `/ops` dashboard (HTTP Basic,
-     * username ignored — see `middleware/ops-auth.ts`). Unset ⇒ the
-     * dashboard 401s unconditionally (fails closed). Set via `wrangler
-     * secret put OPS_DASHBOARD_PASSWORD [--env <env>]` in deployed envs.
+     * Comma-separated `users.id`s allowed into the cross-tenant `/ops`
+     * dashboard with a normal app session (see `middleware/ops-auth.ts`).
+     * Non-secret. Empty/unset ⇒ no human access (CI's OIDC bearer still works).
      */
-    OPS_DASHBOARD_PASSWORD?: string;
+    OPS_OPERATOR_USER_IDS?: string;
     /**
      * Workers Analytics Engine dataset that `middleware/telemetry.ts` writes one
      * point per API request to. Bound in staging + production only; unbound
