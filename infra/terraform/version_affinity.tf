@@ -42,7 +42,7 @@ resource "cloudflare_ruleset" "version_affinity_igt_fyi" {
   rules = [{
     ref         = "workers_version_key"
     description = "Workers version affinity (production hosts, not version-override requests)"
-    expression  = "(http.host in {\"app.igt.fyi\" \"www.igt.fyi\" \"igt.fyi\"}) and not any(http.request.headers.names[*] == \"cloudflare-workers-version-overrides\")"
+    expression  = "(http.host in {\"app.igt.fyi\" \"www.igt.fyi\" \"igt.fyi\"}) and not any(lower(http.request.headers.names[*])[*] == \"cloudflare-workers-version-overrides\")"
     action      = "rewrite"
     action_parameters = {
       headers = {
