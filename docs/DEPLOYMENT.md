@@ -229,20 +229,38 @@ for an unconfigured provider) instead of signing with anything predictable.
 > inherit those, so staging/production are closed by default — keep it that way.
 > See `docs/AUTH.md`.
 
-**OPS_DASHBOARD_PASSWORD**. The cross-tenant `/ops` dashboard (platform-wide
-counts and trends — see `routes/ops.ts`) is gated by a single shared HTTP Basic
-password, not a family session — there's no platform-admin role, so it can't
-reuse `requireAdmin`. `wrangler.jsonc` ships a **dev-only** value in `vars`;
-staging/production must set a real secret:
+**OPS_OPERATOR_USER_IDS**. The cross-tenant `/ops` dashboard (platform-wide
+counts and trends — see `routes/ops.ts`) is opened with a normal app sign-in
+(the `igt_session` cookie, same origin) by users whose `users.id` is listed in
+this **non-secret** var — there's no platform-admin role, so it can't reuse
+`requireAdmin`. It is a comma-separated list per env in `wrangler.jsonc`
+(`vars` under `env.staging` / `env.production`), empty by default: **empty ⇒ no
+human access** (CI's GitHub OIDC bearer still works, see `docs/AUTH.md`). A
+signed-in user who isn't listed gets 403; nobody signed in gets 401 (a browser
+opening `/ops/` gets a short page linking to the app).
 
-```bash
-cd apps/api
-echo "<a strong password>" | pnpm wrangler secret put OPS_DASHBOARD_PASSWORD --env staging
-echo "<a different one>"   | pnpm wrangler secret put OPS_DASHBOARD_PASSWORD --env production
-```
+Owner steps, once per env (the old `OPS_DASHBOARD_PASSWORD` secret is gone):
 
-Unset ⇒ `/ops/*` 401s unconditionally (fails closed) rather than falling back
-to the checked-in dev value.
+1. Sign in to the app in that env with the account you want as operator, then
+   look up its id yourself (you run this; it reads production data):
+
+   ```bash
+   cd apps/api
+   pnpm wrangler d1 execute igt-staging    --env staging    --remote --command "select id, email from users"
+   pnpm wrangler d1 execute igt-production --env production --remote --command "select id, email from users"
+   ```
+
+   (Use the `database_name` from `wrangler.jsonc` if yours differs.)
+2. Put the id(s) in `OPS_OPERATOR_USER_IDS` for that env in `wrangler.jsonc`
+   (`"id1,id2"`) and deploy.
+3. Delete the now-unused secret:
+
+   ```bash
+   pnpm wrangler secret delete OPS_DASHBOARD_PASSWORD --env staging
+   pnpm wrangler secret delete OPS_DASHBOARD_PASSWORD --env production
+   ```
+
+Until step 2 is deployed, `/ops` is reachable only by CI (OIDC).
 
 **Request telemetry (Analytics Engine)**. Staging and production write one
 Workers Analytics Engine data point per API request — route *pattern* (never

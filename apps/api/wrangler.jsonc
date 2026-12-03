@@ -113,12 +113,6 @@
         // Empty locally: APNs speaks HTTP/2 only and `wrangler dev` can't reach
         // it. See docs/DEPLOYMENT.md § Push notifications.
         "APNS_TEAM_ID": "",
-        // DEV ONLY password for the /ops dashboard (middleware/ops-auth.ts) —
-        // HTTP Basic, username ignored. Deployed envs set this via `wrangler
-        // secret put OPS_DASHBOARD_PASSWORD --env <env>`; unset ⇒ the
-        // dashboard 401s unconditionally, so staging/production fail closed
-        // until someone deliberately sets the secret.
-        "OPS_DASHBOARD_PASSWORD": "dev-ops-password",
     },
     "d1_databases": [
         {
@@ -183,6 +177,10 @@
                 // users.id of the synthetic smoke account (created by hand, see
                 // docs/DEPLOYMENT.md § Smoke probes). Empty => /api/auth/smoke-session 404s.
                 "SMOKE_USER_ID": "",
+                // users.id of each person allowed into /ops with a normal app
+                // sign-in (comma-separated; non-secret). Empty => no human access.
+                // See docs/DEPLOYMENT.md (OPS_OPERATOR_USER_IDS).
+                "OPS_OPERATOR_USER_IDS": "",
             },
             // Each host routes to this Worker (custom_domain provisions DNS + cert;
             // the zone must be on Cloudflare). The Worker picks what to serve from
@@ -289,6 +287,10 @@
                 // users.id of the synthetic smoke account (created by hand, see
                 // docs/DEPLOYMENT.md § Smoke probes). Empty => /api/auth/smoke-session 404s.
                 "SMOKE_USER_ID": "",
+                // users.id of each person allowed into /ops with a normal app
+                // sign-in (comma-separated; non-secret). Empty => no human access.
+                // See docs/DEPLOYMENT.md (OPS_OPERATOR_USER_IDS).
+                "OPS_OPERATOR_USER_IDS": "",
             },
             // Mirrors staging (see §7 of docs/DEPLOYMENT.md), plus the igt.fyi apex
             // as an alias that 301s to www. The legacy host stays forever (old app

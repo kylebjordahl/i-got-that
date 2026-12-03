@@ -573,6 +573,26 @@ uses a small server-side bounce instead of a manual copy/paste:
   error path: the Worker redirects to a scheme nothing is listening for, and
   the user is left on a blank browser sheet.
 
+## Ops access
+
+The cross-tenant `/ops` dashboard has no password. `middleware/ops-auth.ts`
+accepts exactly two kinds of caller:
+
+- **Humans**: an ordinary app session, from the `igt_session` cookie (the web
+  app is same-origin, so the dashboard's `fetch` calls carry it) or
+  `Authorization: Bearer <session token>`, resolved by the same
+  `getUserBySessionToken` as `authMiddleware`. The user's `users.id` must be in
+  the non-secret var `OPS_OPERATOR_USER_IDS` (comma-separated; empty ⇒ no human
+  access). No credentials ⇒ 401; signed in but not listed ⇒ 403. A browser
+  opening `/ops/` (Accept: text/html) gets a short page linking to the app
+  instead of a prompt.
+- **CI probes**: a GitHub OIDC bearer (next section).
+
+A bearer is routed by shape: three dot-separated base64url segments ⇒ OIDC
+only; anything else (session tokens are hex, `randomToken`) ⇒ session only.
+Neither path falls back to the other, and when a bearer is present the cookie
+is ignored. Owner setup: `docs/DEPLOYMENT.md` (OPS_OPERATOR_USER_IDS).
+
 ## Probe auth (GitHub Actions OIDC)
 
 CI probes (the post-deploy smoke suite, the production health check, the
@@ -584,9 +604,9 @@ The workflow requests a token with `permissions: id-token: write` and the
 audience `igt-smoke-<env>`. The Worker (`lib/github-oidc.ts`) accepts it in
 two places, and nowhere else:
 
-1. `Authorization: Bearer <jwt>` on `/ops/*`, as an alternative to the ops
-   password (`middleware/ops-auth.ts`). The password path is untouched, and a
-   Bearer header never falls back to it.
+1. `Authorization: Bearer <jwt>` on `/ops/*`, as an alternative to an operator
+   session (see "Ops access" below; `middleware/ops-auth.ts`). A JWT-shaped
+   Bearer that fails verification never falls back to the session path.
 2. `POST /api/auth/smoke-session` (Bearer jwt) returns an ordinary session for
    the single user in `SMOKE_USER_ID`, valid 15 minutes. `SMOKE_USER_ID` empty
    => 404. Any verification failure => a bare `401 {"error":"unauthorized"}`;
