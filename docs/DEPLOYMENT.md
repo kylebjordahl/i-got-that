@@ -12,7 +12,9 @@ Actions:
 
 Both deploy workflows call the reusable `deploy.yml`, which builds the Flutter
 web client, applies Terraform (durable infra), applies the D1 migrations, then
-`wrangler deploy`s the Worker for that environment. The **test gate lives
+deploys the Worker for that environment: **staging** with a straight
+`wrangler deploy`, **production** as a staged canary ramp (`wrangler versions
+upload` + `versions deploy`, see "Production canary ramp" below). The **test gate lives
 upstream**, not in `deploy.yml`: staging only runs after the `CI` workflow
 succeeds for the commit (`deploy-staging.yml` keys off `workflow_run` and deploys
 that exact SHA), and production re-verifies that both `CI` **and** the staging
@@ -87,6 +89,10 @@ why each store upload is a separate job from its build.
   Deployment branches: `smoke-staging` -> `main` only; `smoke-production` ->
   `main` and tags `v*`. They carry no secrets. Their names are the OIDC
   `environment` claim the Worker checks (`GITHUB_OIDC_ENVIRONMENT`).
+- Create **`canary-soak`** for the production ramp's waits (see "Production
+  canary ramp"): a **60-minute wait timer**, no required reviewers, and
+  deployment branches limited to `main` and tags `v*`. It is only ever the
+  environment of a do-nothing job, so no probe or secret ever runs in it.
 
 ### 4. Terraform state backend (R2)
 
@@ -1045,9 +1051,12 @@ composite action `.github/actions/smoke`, not a separate reusable workflow.
 
 1. Create GitHub Environments `smoke-staging` and `smoke-production` (§3): no
    reviewers; deployment branches `main` (and `v*` tags for production).
-2. Create the smoke account (below) in each env. Until then the authenticated
+2. Create GitHub Environment `canary-soak` (§3): 60-minute wait timer, no
+   reviewers; deployment branches `main` and tags `v*`. The production ramp
+   needs it (see "Production canary ramp").
+3. Create the smoke account (below) in each env. Until then the authenticated
    specs skip and only the unauthenticated + `/ops/health` checks run.
-3. After merging, **deploy staging and production once** so the new
+4. After merging, **deploy staging and production once** so the new
    `GITHUB_OIDC_ENVIRONMENT` values reach the Workers. Until production is
    redeployed, its OIDC checks fail the `environment` claim (and the first
    scheduled `prod-check` will open an issue).
@@ -1075,6 +1084,92 @@ Until you do, `POST /api/auth/smoke-session` returns 404 (OIDC-authenticated
    The id is not a secret.
 4. To turn it off again, set it back to `""` and deploy.
 
+## Production canary ramp
+
+Publishing a release runs `deploy.yml` with `environment: production`, which
+does **not** `wrangler deploy`. It ramps traffic onto the new Worker **Version**
+(Cloudflare gradual deployments) and rolls back automatically:
+
+```
+deploy job : record current version (old) -> migrations -> versions upload (new)
+             -> versions deploy new@0% old@100%
+canary-smoke   Playwright suite pinned to `new` (0% traffic, by header)
+ramp-10        new@10%  old@90%
+wait-10        60-minute wait (GitHub Environment `canary-soak`, no runner held)
+gate-10        compare canary to baseline (below)
+ramp-50        new@50%  old@50%
+wait-50        60-minute wait
+gate-50        compare again
+ramp-100       new@100%   (+ `wrangler triggers deploy`)
+smoke-final    Playwright suite, no override: what users get
+post-deploy-check   prod-check.yml (suite + issue open/close)
+rollback       if any job above failed or the run was cancelled: old@100%
+```
+
+A release therefore takes at least two hours plus the suite runs. The waits are
+jobs on the `canary-soak` Environment: its wait timer queues the job without a
+runner, and the job itself only `echo`s. The soak jobs cannot call the API (their
+OIDC `environment` claim would be `canary-soak`, which the Worker does not
+trust), so each soak is followed by a separate **gate** job in `smoke-production`.
+
+**The gate** (`tools/canary-gate.mjs`, pure decision in `evaluateGate`, tests in
+`tools/canary-gate.test.mjs`) mints an OIDC token, then reads
+`GET /api/ops/versions?minutes=60` and `GET /api/ops/health`. It fails if:
+
+- `/ops/health` `ok` is not `true` (any failing critical check);
+- the canary's 5xx rate is above the previous version's rate **+ 0.5 percentage
+  points** (0.005);
+- the canary's p95 latency is above **1.3x** the previous version's p95.
+
+If the canary served **fewer than 50 requests** in the window, the comparison is
+skipped and the gate passes with a `::warning::` (insufficient traffic: the
+smoke test is then the signal). The same warning-and-pass applies if request
+telemetry isn't configured (`configured:false`), or if the previous version has
+no traffic to compare against (the canary is then held to a 0.5% 5xx rate and
+its latency is not compared). Health is always enforced. The gate's own
+requests carry the version-override header for the canary: only the new version
+trusts the `smoke-production` OIDC environment, and the old one may not even
+have `/ops/versions`, so an unpinned call could land on the wrong side of the
+split.
+
+**Rollback.** The `rollback` job runs `wrangler versions deploy <old>@100%` when
+any ramp job fails *or the run is cancelled* (cancelling the run is how to abort
+a ramp). It never runs if nothing was changed: it requires the `deploy` job to
+report that the new version entered the deployment and to have recorded the
+previous version. A failing `post-deploy-check` does not roll back (it opens the
+`prod-check` issue). Migrations are never rolled back; that is why they must be
+expand/contract (see Notes below, and the CI job `Schema compat (previous
+release)`).
+
+**Manual rollback.** Later, or if the job couldn't: `cd apps/api && pnpm
+wrangler versions list --env production`, then `pnpm wrangler versions deploy
+<good-version-id>@100% --env production -y`. (`pnpm wrangler rollback --env
+production` also works.) A deployment left split by an interrupted run makes the
+next release's `deploy` job refuse to start; deploy one good version at 100% by
+hand to clear it.
+
+**What `versions upload` does and doesn't carry.** It uploads the code, the
+static assets (`./public`, built before it as for `wrangler deploy`), bindings and
+`vars`, and inherits existing secrets. It does **not** apply routes/custom
+domains, cron triggers or queue-consumer settings, which only `wrangler deploy`
+does. `ramp-100` runs `wrangler triggers deploy` for routes and crons (it warns
+rather than fails); a change to queue-consumer settings (`max_batch_size` etc.)
+needs a one-off `cd apps/api && pnpm wrangler deploy --env production`.
+
+**Things to know**
+
+- The `Deploy` concurrency group is held for the whole ramp (2+ hours), so staging
+  deploys queue behind it (only the newest queued run survives).
+- Static assets are per Version. While the split is 10/50% a browser can fetch
+  `index.html` from one version and a script from the other. Flutter's
+  `main.dart.js` is not content-hashed. Watch for this in the smoke/gate results
+  and the canary's 4xx rate; Cloudflare's version affinity is the lever if it bites.
+- The mobile store uploads (`testflight-upload`, `play-upload`) depend on the
+  `deploy` job, so they start when the new version is in the deployment at 0%,
+  not when the ramp finishes.
+- Probe jobs and traffic jobs have no GitHub Environment approval; the
+  `production-backend` approval (if you set reviewers) is asked once, at `deploy`.
+
 ## Day-to-day flow
 
 - **Staging**: merge to `main` → once `CI` passes, `Deploy staging` runs
@@ -1094,10 +1189,15 @@ Until you do, `POST /api/auth/smoke-session` returns 404 (OIDC-authenticated
   run finished — `verify` enforces both): **Releases → open the existing draft (already
   correctly tagged and targeted) → Publish**. That fires `Deploy production`,
   which waits for your approval (if you set required reviewers) before
-  deploying. Publishing is the only manual step — nothing to hand-type, and
+  ramping. Publishing is the only manual step — nothing to hand-type, and
   no separate `git tag`/push.
-- **Rollback**: re-run a previous successful `Deploy production` run, or
-  `cd apps/api && pnpm wrangler rollback --env production`.
+- **Rollback**: automatic during a release: any failed ramp step, smoke test or
+  canary gate (or cancelling the run) redeploys the previous version at 100%.
+  Afterwards, by hand: `cd apps/api && pnpm wrangler versions deploy
+  <good-version-id>@100% --env production -y` (list ids with `pnpm wrangler
+  versions list --env production`), or `pnpm wrangler rollback --env production`.
+  Re-running an old `Deploy production` run now ramps that release as a new
+  version rather than flipping back instantly. See "Production canary ramp".
 
 ## Verifying a deploy
 

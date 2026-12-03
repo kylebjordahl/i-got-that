@@ -181,6 +181,13 @@ jobs:
     # reviewer or branch policy on one doesn't block the other, and so their
     # deployment histories don't interleave.
     environment: ${{ inputs.environment }}-backend
+    # Production only (#328): the version ids the ramp jobs below need, and
+    # whether the new version has been put into the deployment (the rollback
+    # job runs only if it has — see `rollback`).
+    outputs:
+      new_version: ${{ steps.upload.outputs.new_version }}
+      old_version: ${{ steps.current.outputs.old_version }}
+      deployed: ${{ steps.zero.outputs.deployed }}
     # Everything else is derived from `environment` (staging | production).
     env:
       WRANGLER_ENV: "${{ inputs.environment }}"
@@ -342,7 +349,9 @@ jobs:
             exit 1
           fi
 
+      # Staging is a straight `wrangler deploy` (smoke runs after it).
       - name: Apply D1 migrations + deploy Worker
+        if: inputs.environment == 'staging'
         working-directory: apps/api
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -350,6 +359,92 @@ jobs:
         run: |
           pnpm wrangler d1 migrations apply "$D1_DATABASE" --env "$WRANGLER_ENV" --remote
           pnpm wrangler deploy --env "$WRANGLER_ENV"
+
+      # ---- Production: staged ramp (#328; docs/DEPLOYMENT.md § Canary ramp) ----
+      # This job ends with the new version in the deployment at 0% traffic. The
+      # jobs after it (smoke, 10%, soak, gate, 50%, soak, gate, 100%, smoke)
+      # move traffic; `rollback` puts the old version back at 100%.
+      #
+      # Recorded BEFORE anything changes: the rollback target. It must be the
+      # single version serving 100% right now. A split deployment means an
+      # earlier ramp was interrupted; refuse rather than guess which side is good.
+      - name: Record the currently deployed version (rollback target)
+        if: inputs.environment == 'production'
+        id: current
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          pnpm wrangler deployments status --env production --json > "$RUNNER_TEMP/current.json" \
+            || { cat "$RUNNER_TEMP/current.json"; exit 1; }
+          cat "$RUNNER_TEMP/current.json"
+          serving=$(jq -r '[.versions[] | select(.percentage > 0)] | length' "$RUNNER_TEMP/current.json")
+          old=$(jq -r '[.versions[] | select(.percentage == 100)] | .[0].version_id // empty' "$RUNNER_TEMP/current.json")
+          if [ "$serving" != "1" ] || [ -z "$old" ]; then
+            echo "::error::Production is not serving a single version at 100% (an earlier ramp" \
+                 "was interrupted?). Fix it by hand first: cd apps/api && pnpm wrangler" \
+                 "versions deploy <good-version>@100% --env production -y (docs/DEPLOYMENT.md § Canary ramp)."
+            exit 1
+          fi
+          echo "Rollback target (currently at 100%): $old"
+          echo "old_version=$old" >> "$GITHUB_OUTPUT"
+
+      - name: Apply D1 migrations
+        if: inputs.environment == 'production'
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: pnpm wrangler d1 migrations apply "$D1_DATABASE" --env production --remote
+
+      # `versions upload` builds the Worker and its static assets (./public,
+      # the `assets` block in wrangler.jsonc) into a new Version without
+      # deploying it. The id comes from wrangler's output file.
+      - name: Upload new version (not deployed yet)
+        if: inputs.environment == 'production'
+        id: upload
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/wrangler-upload.ndjson
+          BUILD_NAME: ${{ needs.version.outputs.build_name }}
+          OLD: ${{ steps.current.outputs.old_version }}
+        run: |
+          set -euo pipefail
+          pnpm wrangler versions upload --env production \
+            --message "Release ${BUILD_NAME} (${GITHUB_SHA::7})"
+          new=$(jq -rs '[.[] | select(.type == "version-upload")] | last | .version_id // empty' "$WRANGLER_OUTPUT_FILE_PATH")
+          if ! printf '%s' "$new" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'; then
+            echo "::error::Could not read the new version id from wrangler's output file."
+            cat "$WRANGLER_OUTPUT_FILE_PATH" || true
+            exit 1
+          fi
+          if [ "$new" = "$OLD" ]; then
+            echo "::error::The uploaded version is the one already serving production."
+            exit 1
+          fi
+          echo "New version: $new"
+          echo "new_version=$new" >> "$GITHUB_OUTPUT"
+
+      # The new version enters the deployment at 0%: no user traffic, but the
+      # smoke job can reach it with the Cloudflare-Workers-Version-Overrides header.
+      - name: Deploy new version at 0%
+        if: inputs.environment == 'production'
+        id: zero
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          NEW: ${{ steps.upload.outputs.new_version }}
+          OLD: ${{ steps.current.outputs.old_version }}
+        run: |
+          set -euo pipefail
+          pnpm wrangler versions deploy "$NEW@0%" "$OLD@100%" --env production -y \
+            --message "Canary ${NEW} at 0% (${GITHUB_SHA::7})"
+          echo "deployed=true" >> "$GITHUB_OUTPUT"
 
       # No post-deploy probe of the public origin: the Cloudflare edge in front
       # of both hostnames answers a plain curl with 403 (bot protection / an
@@ -384,6 +479,276 @@ jobs:
         with:
           environment: staging
           artifact-name: smoke-report-staging
+
+  # ======================== Production canary ramp (#328) ========================
+  # deploy (new version at 0%) -> canary-smoke -> 10% -> soak -> gate -> 50% ->
+  # soak -> gate -> 100% -> final smoke -> prod-check. Any failure or cancellation
+  # after the new version entered the deployment runs `rollback`. Every probe job
+  # lives in this file (OIDC `job_workflow_ref`) in the reviewer-free
+  # `smoke-production` Environment; traffic jobs use no Environment so the
+  # `production-backend` approval is asked once, at `deploy`.
+
+  canary-smoke:
+    name: Smoke → production canary (0%)
+    if: inputs.environment == 'production'
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: smoke-production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/pnpm-install
+      # Pinned to the new version by header; it is in the deployment at 0%.
+      - uses: ./.github/actions/smoke
+        with:
+          environment: production
+          version-id: ${{ needs.deploy.outputs.new_version }}
+          artifact-name: smoke-report-production-canary
+
+  ramp-10:
+    name: Ramp → 10%
+    if: inputs.environment == 'production'
+    needs: [deploy, canary-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/pnpm-install
+      - name: Set traffic to 10% new / 90% previous
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          NEW: ${{ needs.deploy.outputs.new_version }}
+          OLD: ${{ needs.deploy.outputs.old_version }}
+        run: |
+          pnpm wrangler versions deploy "$NEW@10%" "$OLD@90%" --env production -y \
+            --message "Ramp ${NEW} to 10%"
+
+  wait-10:
+    name: Soak 60 min (10%)
+    if: inputs.environment == 'production'
+    needs: ramp-10
+    runs-on: ubuntu-latest
+    # Holds no runner while waiting: the 60-minute wait timer on the `canary-soak`
+    # Environment keeps this job queued, and only then does it take a runner for
+    # one `echo`. Its OIDC `environment` claim would be canary-soak, which the
+    # Worker does not trust, so it must never call the API: the gate that follows
+    # (a separate job in `smoke-production`) does.
+    environment: canary-soak
+    permissions: {}
+    steps:
+      - run: echo "Soak finished (10%)."
+
+  gate-10:
+    name: Canary gate (10%)
+    if: inputs.environment == 'production'
+    needs: [deploy, wait-10]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: smoke-production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      # Gate after the 10% soak. Calls are pinned to the canary version (see tools/canary-gate.mjs):
+      # only it trusts the smoke-production OIDC environment and has /ops/versions.
+      - name: Compare canary to baseline
+        env:
+          GATE_BASE_URL: https://app.igt.fyi
+          GATE_WORKER_NAME: igt-api-production
+          GATE_OIDC_AUDIENCE: igt-smoke-production
+          GATE_CANARY_VERSION: ${{ needs.deploy.outputs.new_version }}
+          GATE_BASELINE_VERSION: ${{ needs.deploy.outputs.old_version }}
+          GATE_MINUTES: "60"
+        run: node tools/canary-gate.mjs
+
+  ramp-50:
+    name: Ramp → 50%
+    if: inputs.environment == 'production'
+    needs: [deploy, gate-10]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/pnpm-install
+      - name: Set traffic to 50% new / 50% previous
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          NEW: ${{ needs.deploy.outputs.new_version }}
+          OLD: ${{ needs.deploy.outputs.old_version }}
+        run: |
+          pnpm wrangler versions deploy "$NEW@50%" "$OLD@50%" --env production -y \
+            --message "Ramp ${NEW} to 50%"
+
+  wait-50:
+    name: Soak 60 min (50%)
+    if: inputs.environment == 'production'
+    needs: ramp-50
+    runs-on: ubuntu-latest
+    # Holds no runner while waiting: the 60-minute wait timer on the `canary-soak`
+    # Environment keeps this job queued, and only then does it take a runner for
+    # one `echo`. Its OIDC `environment` claim would be canary-soak, which the
+    # Worker does not trust, so it must never call the API: the gate that follows
+    # (a separate job in `smoke-production`) does.
+    environment: canary-soak
+    permissions: {}
+    steps:
+      - run: echo "Soak finished (50%)."
+
+  gate-50:
+    name: Canary gate (50%)
+    if: inputs.environment == 'production'
+    needs: [deploy, wait-50]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: smoke-production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      # Gate after the 50% soak. Calls are pinned to the canary version (see tools/canary-gate.mjs):
+      # only it trusts the smoke-production OIDC environment and has /ops/versions.
+      - name: Compare canary to baseline
+        env:
+          GATE_BASE_URL: https://app.igt.fyi
+          GATE_WORKER_NAME: igt-api-production
+          GATE_OIDC_AUDIENCE: igt-smoke-production
+          GATE_CANARY_VERSION: ${{ needs.deploy.outputs.new_version }}
+          GATE_BASELINE_VERSION: ${{ needs.deploy.outputs.old_version }}
+          GATE_MINUTES: "60"
+        run: node tools/canary-gate.mjs
+
+  ramp-100:
+    name: Ramp → 100%
+    if: inputs.environment == 'production'
+    needs: [deploy, gate-50]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/pnpm-install
+      - name: Set traffic to 100% new / 0% previous
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          NEW: ${{ needs.deploy.outputs.new_version }}
+          OLD: ${{ needs.deploy.outputs.old_version }}
+        run: |
+          pnpm wrangler versions deploy "$NEW@100%" "$OLD@0%" --env production -y \
+            --message "Ramp ${NEW} to 100%"
+          # `versions upload` / `versions deploy` do not apply routes, custom
+          # domains or cron triggers (only `wrangler deploy` does). They rarely
+          # change; apply them now that the new version is at 100%. A failure here
+          # warns and does not roll back (nothing user-visible depends on it).
+          pnpm wrangler triggers deploy --env production \
+            || echo "::warning::wrangler triggers deploy failed; routes/crons may be stale (run it by hand)."
+
+  smoke-final:
+    name: Smoke → production (100%)
+    if: inputs.environment == 'production'
+    needs: [deploy, ramp-100]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: smoke-production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/pnpm-install
+      # No version override: this is what users get.
+      - uses: ./.github/actions/smoke
+        with:
+          environment: production
+          artifact-name: smoke-report-production-final
+
+  # Opens/closes the `prod-check` issue from the same suite. `job_workflow_ref`
+  # of its jobs is prod-check.yml, which the Worker trusts. The grants here cap
+  # what the called jobs may request (deploy-production.yml must grant them too).
+  post-deploy-check:
+    name: Production check
+    if: inputs.environment == 'production'
+    needs: smoke-final
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    uses: ./.github/workflows/prod-check.yml
+
+  # Puts the previous version back at 100% when any ramp step failed or the run
+  # was cancelled (cancelling the run is the way to abort a ramp). `always()` so
+  # it still evaluates after a failed/cancelled upstream job, then it checks the
+  # results explicitly. Never runs when nothing was changed: it needs the
+  # deploy job to have put the new version in the deployment (`deployed`) and to
+  # have recorded the previous one. A failure of `post-deploy-check` does not
+  # roll back (it is monitoring; it opens an issue).
+  rollback:
+    name: Roll back → previous version
+    if: >-
+      ${{ always() && inputs.environment == 'production'
+      && needs.deploy.outputs.deployed == 'true'
+      && needs.deploy.outputs.old_version != ''
+      && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    needs:
+      - deploy
+      - canary-smoke
+      - ramp-10
+      - wait-10
+      - gate-10
+      - ramp-50
+      - wait-50
+      - gate-50
+      - ramp-100
+      - smoke-final
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/pnpm-install
+      - name: Deploy previous version at 100%
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          OLD: ${{ needs.deploy.outputs.old_version }}
+          NEW: ${{ needs.deploy.outputs.new_version }}
+        run: |
+          echo "::error::Rolling production back to ${OLD} (abandoning ${NEW})."
+          pnpm wrangler versions deploy "$OLD@100%" --env production -y \
+            --message "Rollback to ${OLD}: ramp of ${NEW} failed or was cancelled"
+          echo "### Rolled back" >> "$GITHUB_STEP_SUMMARY"
+          echo "Production is back on \`${OLD}\` at 100%. Migrations are not rolled back (expand/contract)." >> "$GITHUB_STEP_SUMMARY"
 
   # Building/signing/uploading in `testflight` below is the expensive part of
   # deploying to TestFlight (and the reason that job needs macOS runners), so

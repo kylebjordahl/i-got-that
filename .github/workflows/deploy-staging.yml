@@ -33,6 +33,11 @@ jobs:
       # reusable workflow's jobs are capped by this grant, so the job's own
       # `id-token: write` is not enough on its own.
       id-token: write
+      # Never used for staging, but deploy.yml's production-only
+      # `post-deploy-check` job (a nested call to prod-check.yml) requests it,
+      # and GitHub validates the request against this grant even when the job
+      # is skipped (same trap as `actions: read` above).
+      issues: write
     uses: ./.github/workflows/deploy.yml
     with:
       environment: staging
