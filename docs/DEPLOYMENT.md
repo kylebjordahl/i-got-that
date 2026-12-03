@@ -940,6 +940,38 @@ Deliberately **not** enabled or managed:
   `automatic_https_rewrites`, `email_obfuscation`) are left alone. The Free
   Managed Ruleset and L7 DDoS protection are already deployed by Cloudflare.
 
+### 14. Smoke probes (GitHub OIDC)
+
+CI probes authenticate to the Worker with a GitHub Actions OIDC token; there is
+no shared secret to provision. The trust policy is non-secret vars in
+`apps/api/wrangler.jsonc` (per env, already set), described in
+[AUTH.md § Probe auth](AUTH.md#probe-auth-github-actions-oidc):
+
+| Var | Staging | Production |
+|---|---|---|
+| `GITHUB_OIDC_AUDIENCE` | `igt-smoke-staging` | `igt-smoke-production` |
+| `GITHUB_OIDC_ENVIRONMENT` | `staging` | `production` |
+| `GITHUB_OIDC_REPOSITORY_ID` | `1283609185` | `1283609185` |
+| `GITHUB_OIDC_WORKFLOW_REFS` | `deploy.yml`, `deploy-staging.yml` @ main | `deploy.yml`, `deploy-production.yml` @ `v*` tags; `prod-check.yml` @ main and `v*` tags |
+| `SMOKE_USER_ID` | `""` until step below | `""` until step below |
+
+Workflows that mint a token need `permissions: id-token: write`, must run their
+probe job in the GitHub Environment named by `GITHUB_OIDC_ENVIRONMENT`, and
+request audience `igt-smoke-<env>`.
+
+**Manual step per env: create the smoke account and set `SMOKE_USER_ID`.**
+Until you do, `POST /api/auth/smoke-session` returns 404 (OIDC-authenticated
+`/ops` calls work regardless).
+
+1. Sign in once to the env as a dedicated throwaway identity (for example a
+   magic link to a mailbox you own that isn't a real family member), and
+   create a small family for it. Don't connect real calendar accounts.
+2. Find its id: `cd apps/api && pnpm wrangler d1 execute <db> --env <env>
+   --remote --command "select id, username from users where username = '<email>'"`.
+3. Put that id in `SMOKE_USER_ID` for the env in `wrangler.jsonc` and deploy.
+   The id is not a secret.
+4. To turn it off again, set it back to `""` and deploy.
+
 ## Day-to-day flow
 
 - **Staging**: merge to `main` → once `CI` passes, `Deploy staging` runs
@@ -978,6 +1010,17 @@ cd apps/api && pnpm wrangler tail --env staging        # live logs
 - **Migrations** are applied by `wrangler d1 migrations apply` against the
   `d1_migrations` table — additive and idempotent. Generate new ones with
   `pnpm db:generate` (Drizzle) and commit `libs/db/migrations/*`.
+- **Migrations must be backward compatible with the previous release
+  (expand/contract).** The pipeline applies migrations before deploying, and
+  never rolls them back, so during a canary ramp and after a rollback the
+  *previous* release's code runs against the *new* schema. Add columns/tables
+  (nullable or defaulted) in one release; drop, rename or tighten them only in a
+  later release, after nothing deployed reads or writes them. The CI job
+  `Schema compat (previous release)` runs the latest release tag's API tests
+  (`vitest run --root apps/api`) against HEAD's `libs/db/migrations` and fails
+  the PR if a migration breaks them. It picks the tag with
+  `git describe --tags` (published releases only; skipped with a notice if there
+  is none).
 - **Resetting staging data (destructive)** — the external-accounts + input/output
   feeds change (#26) is a breaking data-model reset with no clean migration (no
   real customers yet). The migration history is squashed to a single baseline. To

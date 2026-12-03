@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:app_links/app_links.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/semantics.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'app_shell.dart';
@@ -16,7 +17,20 @@ import 'theme/app_theme.dart';
 import 'widgets/app_bottom_nav.dart';
 import 'widgets/env_ribbon.dart';
 
+/// Held for the app's lifetime. Dropping it would let the framework turn the
+/// semantics tree back off, so it is deliberately never released.
+SemanticsHandle? webSemanticsHandle;
+
 void main() {
+  if (kIsWeb) {
+    // Flutter web builds its accessibility (semantics) tree only once a user
+    // asks for it, via the hidden "Enable accessibility" button. Turn it on
+    // up front so the DOM always carries roles and labels: screen readers
+    // need no extra step, and the automated Playwright smoke tests can find
+    // elements by role/label instead of relying on that button.
+    WidgetsFlutterBinding.ensureInitialized();
+    webSemanticsHandle = SemanticsBinding.instance.ensureSemantics();
+  }
   runApp(const ProviderScope(child: CaretakerApp()));
 }
 

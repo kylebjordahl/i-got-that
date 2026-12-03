@@ -211,6 +211,28 @@ export interface Bindings {
      * unset ⇒ `GET /ops/requests` reports `configured: false`.
      */
     CF_ANALYTICS_API_TOKEN?: string;
+    /**
+     * GitHub Actions OIDC trust policy for CI probes (`lib/github-oidc.ts`,
+     * docs/AUTH.md § Probe auth). Non-secret. The four GITHUB_OIDC_* vars must
+     * ALL be set or OIDC auth is disabled (fails closed).
+     * `GITHUB_OIDC_AUDIENCE`: the `aud` the workflow requests (`igt-smoke-<env>`).
+     */
+    GITHUB_OIDC_AUDIENCE?: string;
+    /** Numeric `repository_id` of the one repo allowed to mint tokens (compared as a string). */
+    GITHUB_OIDC_REPOSITORY_ID?: string;
+    /**
+     * Comma-separated allowed `job_workflow_ref` values:
+     * `owner/repo/.github/workflows/<file>@<ref>`, where `<ref>` may end in a
+     * single `*` (e.g. `refs/tags/v*`).
+     */
+    GITHUB_OIDC_WORKFLOW_REFS?: string;
+    /** Required value of the `environment` claim (the GitHub Environment the job ran in). */
+    GITHUB_OIDC_ENVIRONMENT?: string;
+    /**
+     * `users.id` of the synthetic smoke account `POST /api/auth/smoke-session`
+     * may mint a 15-minute session for. Empty/unset => that route 404s.
+     */
+    SMOKE_USER_ID?: string;
 }
 
 /** Per-request context set by middleware. */
