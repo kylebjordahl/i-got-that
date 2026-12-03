@@ -1,0 +1,70 @@
+name: Smoke suite
+description: >-
+  Install Chromium and run the Playwright smoke suite (@igt/smoke) against a
+  live environment, then upload the HTML report. A composite action rather
+  than a reusable workflow on purpose: the OIDC token's `job_workflow_ref` is
+  the workflow file that DEFINES the job, so the calling job (in deploy.yml or
+  prod-check.yml, both trusted by the Worker) must run these steps itself. The
+  calling job also supplies the GitHub Environment (smoke-<env>) and
+  `permissions: id-token: write`. Assumes the repo is checked out and the
+  pnpm-install action has already run.
+
+inputs:
+  environment:
+    description: staging | production
+    required: true
+  version-id:
+    description: >-
+      Optional Worker version id; pins every request to that version via the
+      Cloudflare-Workers-Version-Overrides header (it must be in the current
+      deployment, even at 0%). Empty means no override.
+    required: false
+    default: ""
+  artifact-name:
+    description: Name of the uploaded report artifact (unique per job in a run)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve Playwright version
+      id: pw
+      shell: bash
+      run: |
+        echo "version=$(node -p "require('./apps/smoke/package.json').devDependencies['@playwright/test']")" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Playwright browsers
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}
+
+    # System dependencies are not part of the cache, so they are installed on
+    # every run (`--with-deps`); the browser download itself is skipped on a hit.
+    - name: Install Chromium
+      shell: bash
+      working-directory: apps/smoke
+      run: pnpm exec playwright install --with-deps chromium
+
+    - name: Run smoke suite (${{ inputs.environment }})
+      shell: bash
+      env:
+        SMOKE_ENV: ${{ inputs.environment }}
+        SMOKE_BASE_URL: ${{ inputs.environment == 'production' && 'https://app.igt.fyi' || 'https://app.staging.igt.fyi' }}
+        SMOKE_SITE_URL: ${{ inputs.environment == 'production' && 'https://www.igt.fyi' || 'https://www.staging.igt.fyi' }}
+        SMOKE_WORKER_NAME: ${{ inputs.environment == 'production' && 'igt-api-production' || 'igt-api-staging' }}
+        SMOKE_OIDC_AUDIENCE: ${{ inputs.environment == 'production' && 'igt-smoke-production' || 'igt-smoke-staging' }}
+        SMOKE_VERSION_ID: ${{ inputs.version-id }}
+      # The suite masks the OIDC and session tokens itself; nothing here echoes them.
+      run: pnpm nx run @igt/smoke:smoke
+
+    - name: Upload Playwright report
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: |
+          apps/smoke/playwright-report
+          apps/smoke/test-results/junit.xml
+        retention-days: 14
+        if-no-files-found: ignore

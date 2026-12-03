@@ -627,7 +627,7 @@ network fetches are throttled to one per minute per isolate. Then, all of:
 | `aud` | `GITHUB_OIDC_AUDIENCE` (`igt-smoke-staging` / `igt-smoke-production`) |
 | `exp`, `iat`, `nbf` | present/valid, 60 s clock skew |
 | `repository_id` | `GITHUB_OIDC_REPOSITORY_ID` (`1283609185`; the id, not the name, so a renamed or recreated repo can't inherit trust) |
-| `environment` | `GITHUB_OIDC_ENVIRONMENT` (the GitHub Environment the job ran in) |
+| `environment` | `GITHUB_OIDC_ENVIRONMENT` (`smoke-staging` / `smoke-production`: dedicated, reviewer-free GitHub Environments used only by probe jobs) |
 | `job_workflow_ref` | one of `GITHUB_OIDC_WORKFLOW_REFS` |
 
 All four `GITHUB_OIDC_*` vars must be non-empty or OIDC auth is **disabled**
@@ -667,8 +667,8 @@ If a new workflow needs probe access, add its file and ref here.
 - **A pull request or other branch in this repo**: its `job_workflow_ref`
   carries a different ref, and `environment` requires a job that was allowed to
   enter the protected GitHub Environment. Run the probe jobs only in that
-  Environment, and keep its branch/tag deployment rules limited to `main` and
-  `v*`.
+  Environment (`smoke-staging` / `smoke-production`), and keep its deployment
+  rules limited to `main` (plus `v*` tags for `smoke-production`).
 - **A stolen token**: it is only valid for the audience of one env (a staging
   token is useless on production), for minutes, and grants only what the two
   endpoints above allow. Smoke-session authority is one synthetic account;

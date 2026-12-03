@@ -8,6 +8,7 @@ Actions:
 | Every push to `main` (after CI passes; docs-only skipped) | `.github/workflows/deploy-staging.yml` | **staging** Worker, + TestFlight (staging flavor) if `mobile` is Nx-affected |
 | A GitHub **Release** is *published* | `.github/workflows/deploy-production.yml` | **production** |
 | Push / PR | `.github/workflows/ci.yml` | tests only (no deploy) |
+| Every 4 hours (`23 */4 * * *`), on demand | `.github/workflows/prod-check.yml` | Playwright smoke suite against **production**; opens/closes a `prod-check` issue |
 
 Both deploy workflows call the reusable `deploy.yml`, which builds the Flutter
 web client, applies Terraform (durable infra), applies the D1 migrations, then
@@ -17,6 +18,14 @@ succeeds for the commit (`deploy-staging.yml` keys off `workflow_run` and deploy
 that exact SHA), and production re-verifies that both `CI` **and** the staging
 deploy went green for the release commit before deploying
 (`deploy-production.yml`'s `verify` job).
+
+After the Worker deploys, **staging** runs the Playwright smoke suite
+(`apps/smoke`, the `smoke-staging` job in `deploy.yml`) against
+`app.staging.igt.fyi`; a red smoke fails the staging run. Production's `verify`
+then also requires that staging run (smoke included) to have **finished at least
+60 minutes ago**, so a release can't go out minutes after staging last changed.
+If it's too soon, `verify` fails with the time after which to retry (re-run the
+workflow). See "Smoke tests and the production check" below (§14).
 
 Wrangler owns the Worker **code + bindings** (`apps/api/wrangler.jsonc`);
 Terraform owns the **durable infra** (the D1 database today; Queues / Email
@@ -72,6 +81,12 @@ why each store upload is a separate job from its build.
   in the Actions run.
 - (Optional) restrict each environment's deployment branches to `main` (and
   `v*` tags for the production environments, since releases are tag-triggered).
+- Also create **`smoke-staging`** and **`smoke-production`**, the dedicated
+  Environments for smoke/probe jobs (§14). **No required reviewers and no wait
+  timer** (the scheduled production check must never stall on an approval).
+  Deployment branches: `smoke-staging` -> `main` only; `smoke-production` ->
+  `main` and tags `v*`. They carry no secrets. Their names are the OIDC
+  `environment` claim the Worker checks (`GITHUB_OIDC_ENVIRONMENT`).
 
 ### 4. Terraform state backend (R2)
 
@@ -992,14 +1007,50 @@ no shared secret to provision. The trust policy is non-secret vars in
 | Var | Staging | Production |
 |---|---|---|
 | `GITHUB_OIDC_AUDIENCE` | `igt-smoke-staging` | `igt-smoke-production` |
-| `GITHUB_OIDC_ENVIRONMENT` | `staging` | `production` |
+| `GITHUB_OIDC_ENVIRONMENT` | `smoke-staging` | `smoke-production` (reviewer-free GitHub Environments, see §3) |
 | `GITHUB_OIDC_REPOSITORY_ID` | `1283609185` | `1283609185` |
 | `GITHUB_OIDC_WORKFLOW_REFS` | `deploy.yml`, `deploy-staging.yml` @ main | `deploy.yml`, `deploy-production.yml` @ `v*` tags; `prod-check.yml` @ main and `v*` tags |
 | `SMOKE_USER_ID` | `""` until step below | `""` until step below |
 
 Workflows that mint a token need `permissions: id-token: write`, must run their
 probe job in the GitHub Environment named by `GITHUB_OIDC_ENVIRONMENT`, and
-request audience `igt-smoke-<env>`.
+request audience `igt-smoke-<env>`. The token's `job_workflow_ref` is the file
+that **defines the job**, which is why the probe jobs live in `deploy.yml` and
+`prod-check.yml` (the files the Worker trusts) and share their steps through the
+composite action `.github/actions/smoke`, not a separate reusable workflow.
+
+#### Smoke tests and the production check
+
+- **Staging**: after `deploy`, the `smoke-staging` job in `deploy.yml` (GitHub
+  Environment `smoke-staging`) installs Chromium (browser cache keyed on the
+  pinned Playwright version), runs `pnpm nx run @igt/smoke:smoke` against
+  `app.staging.igt.fyi` / `www.staging.igt.fyi`, and uploads the HTML report as
+  an artifact. Staging is still a straight `wrangler deploy`: the smoke runs
+  *after* the new code is live, so it detects a bad deploy rather than
+  preventing one. A failure fails the staging run (and `verify` refuses to
+  promote that SHA).
+- **Production check** (`prod-check.yml`): the same suite against
+  `app.igt.fyi` / `www.igt.fyi` (Environment `smoke-production`) every 4 hours,
+  on `workflow_dispatch`, and callable with `workflow_call`. It includes
+  `/api/ops/health`. On failure it opens a GitHub issue labelled `prod-check`
+  (or comments on the open one) with the run link and the failing tests; on the
+  next green run it comments and closes it. The `prod-check` label is created
+  on first failure if missing. The suite never probes the legacy
+  `kylebjordahl.com` hosts (Bot Fight Mode there).
+- Reports: the Actions run's `smoke-report-*` artifact holds the Playwright HTML
+  report and `junit.xml`. Tokens are masked by the suite and never written to
+  them.
+
+**Manual owner steps for the smoke/check pipeline:**
+
+1. Create GitHub Environments `smoke-staging` and `smoke-production` (§3): no
+   reviewers; deployment branches `main` (and `v*` tags for production).
+2. Create the smoke account (below) in each env. Until then the authenticated
+   specs skip and only the unauthenticated + `/ops/health` checks run.
+3. After merging, **deploy staging and production once** so the new
+   `GITHUB_OIDC_ENVIRONMENT` values reach the Workers. Until production is
+   redeployed, its OIDC checks fail the `environment` claim (and the first
+   scheduled `prod-check` will open an issue).
 
 The smoke suite itself is the Nx project `apps/smoke` (Playwright, see its
 [README](../apps/smoke/README.md)); run it with `pnpm nx run @igt/smoke:smoke`
@@ -1032,13 +1083,15 @@ Until you do, `POST /api/auth/smoke-session` returns 404 (OIDC-authenticated
   `play-build` also archive and sign the staging flavor in parallel with the
   backend deploy, and `testflight-upload` / `play-upload` push them to
   TestFlight and Play's internal track once both that build and the backend
-  deploy succeed (see §8 and §11).
+  deploy succeed (see §8 and §11). The staging smoke job (§14) runs after the
+  backend deploy; a failure marks the run red.
 - **Production**: every successful staging deploy also creates/updates a
   **draft** release (`draft-release` job, `deploy-staging.yml`) tagged with
   the same next-version guess the `version` job (`deploy.yml`) computed for
   that run's staging TestFlight build (Conventional Commits since the last
   real tag — see §8) and targeting the commit that just passed staging. So
-  when staging looks good: **Releases → open the existing draft (already
+  when staging looks good (smoke green, and at least 60 minutes since that
+  run finished — `verify` enforces both): **Releases → open the existing draft (already
   correctly tagged and targeted) → Publish**. That fires `Deploy production`,
   which waits for your approval (if you set required reviewers) before
   deploying. Publishing is the only manual step — nothing to hand-type, and

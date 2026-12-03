@@ -37,6 +37,11 @@ jobs:
   # kicking off deploy-staging.yml — poll briefly for that, then give up
   # (a commit that never got a run at all is a mis-targeted release, not a
   # pending one).
+  #
+  # Soak (#327): the staging run (which ends with its smoke job) must also have
+  # finished at least 60 minutes ago, so a release can't go out minutes after a
+  # staging deploy that only just passed smoke. Failing is cheap; the message
+  # says when to retry.
   verify:
     name: Require CI + staging green for ${{ github.sha }}
     runs-on: ubuntu-latest
@@ -53,6 +58,7 @@ jobs:
           # main (head_sha = that commit); the staging deploy is a workflow_run off
           # CI, so it inherits the same head_sha — both are keyed by ${SHA}.
           poll_interval=15
+          min_soak_minutes=60
           timeout_seconds=$((5 * 60))
 
           for wf in ci.yml deploy-staging.yml; do
@@ -64,6 +70,25 @@ jobs:
 
               if [ "$status" = "completed" ] && [ "$conclusion" = "success" ]; then
                 echo "✓ ${wf} has a successful run for ${SHA}"
+                if [ "$wf" = "deploy-staging.yml" ]; then
+                  # The staging run includes its smoke job, so a green run
+                  # means staging passed smoke. Require it to have *soaked*:
+                  # finished at least min_soak_minutes ago (#327). updated_at
+                  # of a completed run is when it finished.
+                  finished=$(echo "$runs" | jq -r '.[0].updated_at')
+                  finished_epoch=$(date -d "$finished" +%s)
+                  ready_epoch=$((finished_epoch + min_soak_minutes * 60))
+                  now_epoch=$(date +%s)
+                  if [ "$now_epoch" -lt "$ready_epoch" ]; then
+                    echo "::error::The staging deploy (including its smoke test) for ${SHA}" \
+                         "finished at ${finished}, less than ${min_soak_minutes} minutes ago." \
+                         "Production promotion needs staging to have soaked first. Retry after" \
+                         "$(date -u -d "@${ready_epoch}" +%Y-%m-%dT%H:%M:%SZ) (re-run this workflow, or" \
+                         "unpublish and re-publish the release)."
+                    exit 1
+                  fi
+                  echo "✓ staging finished ${finished}, soaked at least ${min_soak_minutes} minutes"
+                fi
                 break
               fi
 

@@ -18,7 +18,7 @@ const WF = `${REPO}/.github/workflows`;
 const vars = {
   GITHUB_OIDC_AUDIENCE: 'igt-smoke-staging',
   GITHUB_OIDC_REPOSITORY_ID: '1283609185',
-  GITHUB_OIDC_ENVIRONMENT: 'staging',
+  GITHUB_OIDC_ENVIRONMENT: 'smoke-staging',
   GITHUB_OIDC_WORKFLOW_REFS: [
     `${WF}/deploy.yml@refs/heads/main`,
     `${WF}/deploy.yml@refs/tags/v*`,
@@ -69,7 +69,7 @@ function goodClaims(over: Record<string, unknown> = {}): Record<string, unknown>
     exp: now + 300,
     repository: REPO,
     repository_id: '1283609185',
-    environment: 'staging',
+    environment: 'smoke-staging',
     job_workflow_ref: `${WF}/deploy.yml@refs/heads/main`,
     sha: 'abc123',
     run_id: '42',
@@ -123,7 +123,7 @@ describe('verifyGithubOidcToken', () => {
       fetchImpl: impl,
     });
     expect(claims.repositoryId).toBe('1283609185');
-    expect(claims.environment).toBe('staging');
+    expect(claims.environment).toBe('smoke-staging');
     expect(claims.runId).toBe('42');
   });
 
@@ -144,7 +144,7 @@ describe('verifyGithubOidcToken', () => {
     ['wrong iss', { iss: 'https://evil.example.com' }],
     ['wrong repository_id', { repository_id: '1' }],
     ['numeric repository_id', { repository_id: 1283609185 }],
-    ['wrong environment', { environment: 'production' }],
+    ['wrong environment', { environment: 'smoke-production' }],
     ['missing environment', { environment: undefined }],
     ['other workflow file', { job_workflow_ref: `${WF}/evil.yml@refs/heads/main` }],
     ['fork workflow', { job_workflow_ref: `evil/i-got-that/.github/workflows/deploy.yml@refs/heads/main` }],
@@ -179,7 +179,7 @@ describe('verifyGithubOidcToken', () => {
   it('rejects a tampered payload', async () => {
     const { impl } = jwksFetch(() => [key]);
     const [h, , s] = (await sign(key, goodClaims())).split('.');
-    const p = b64u(JSON.stringify(goodClaims({ environment: 'production', aud: 'x' })));
+    const p = b64u(JSON.stringify(goodClaims({ environment: 'smoke-production', aud: 'x' })));
     await expect(
       verifyGithubOidcToken(`${h}.${p}.${s}`, config, { fetchImpl: impl }),
     ).rejects.toThrow();
@@ -413,7 +413,7 @@ describe('POST /api/auth/smoke-session', () => {
       'garbage',
       await sign(key, goodClaims({ aud: 'nope' })),
       await sign(key, goodClaims({ repository_id: '2' })),
-      await sign(key, goodClaims({ environment: 'production' })),
+      await sign(key, goodClaims({ environment: 'smoke-production' })),
       await sign(key, goodClaims({ job_workflow_ref: `${WF}/x.yml@refs/heads/main` })),
       await sign(key, goodClaims({ exp: 1 })),
       await sign(otherKey, goodClaims()), // kid-2 not in JWKS

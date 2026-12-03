@@ -172,7 +172,7 @@
                 // trusted is a var change + deploy.
                 "GITHUB_OIDC_AUDIENCE": "igt-smoke-staging",
                 "GITHUB_OIDC_REPOSITORY_ID": "1283609185",
-                "GITHUB_OIDC_ENVIRONMENT": "staging",
+                "GITHUB_OIDC_ENVIRONMENT": "smoke-staging",
                 "GITHUB_OIDC_WORKFLOW_REFS": "kylebjordahl/i-got-that/.github/workflows/deploy.yml@refs/heads/main,kylebjordahl/i-got-that/.github/workflows/deploy-staging.yml@refs/heads/main",
                 // users.id of the synthetic smoke account (created by hand, see
                 // docs/DEPLOYMENT.md § Smoke probes). Empty => /api/auth/smoke-session 404s.
@@ -282,7 +282,7 @@
                 // trusted is a var change + deploy.
                 "GITHUB_OIDC_AUDIENCE": "igt-smoke-production",
                 "GITHUB_OIDC_REPOSITORY_ID": "1283609185",
-                "GITHUB_OIDC_ENVIRONMENT": "production",
+                "GITHUB_OIDC_ENVIRONMENT": "smoke-production",
                 "GITHUB_OIDC_WORKFLOW_REFS": "kylebjordahl/i-got-that/.github/workflows/deploy.yml@refs/tags/v*,kylebjordahl/i-got-that/.github/workflows/deploy-production.yml@refs/tags/v*,kylebjordahl/i-got-that/.github/workflows/prod-check.yml@refs/heads/main,kylebjordahl/i-got-that/.github/workflows/prod-check.yml@refs/tags/v*",
                 // users.id of the synthetic smoke account (created by hand, see
                 // docs/DEPLOYMENT.md § Smoke probes). Empty => /api/auth/smoke-session 404s.

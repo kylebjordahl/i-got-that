@@ -359,6 +359,32 @@ jobs:
       # docs/DEPLOYMENT.md § 6. The pre-deploy secret check above is the gate,
       # and it goes through the Cloudflare API rather than the public origin.
 
+  # Post-deploy smoke test (#327). A failure fails this run: deploy-production.yml
+  # won't promote a SHA whose staging run is red. It lives HERE (not in a
+  # separate reusable workflow) because the OIDC token's `job_workflow_ref` is
+  # the file that defines the job, and the Worker only trusts deploy.yml /
+  # prod-check.yml (docs/AUTH.md § Probe auth). The dedicated, reviewer-free
+  # `smoke-<env>` Environment is the token's `environment` claim.
+  smoke-staging:
+    name: Smoke → staging
+    if: inputs.environment == 'staging'
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: smoke-staging
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/pnpm-install
+      - uses: ./.github/actions/smoke
+        with:
+          environment: staging
+          artifact-name: smoke-report-staging
+
   # Building/signing/uploading in `testflight` below is the expensive part of
   # deploying to TestFlight (and the reason that job needs macOS runners), so
   # decide whether it's needed on a cheap ubuntu runner first. Nx-affected is
