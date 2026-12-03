@@ -34,6 +34,47 @@ jobs:
       - name: Unit + integration tests
         run: pnpm nx run-many -t test --projects=tag:language:typescript
 
+  # Expand/contract guard (#325). During a canary ramp or after a rollback the
+  # *previous* release's code runs against the *new* schema (migrations apply
+  # before deploy and are never rolled back). So run the last release tag's API
+  # tests against HEAD's migrations: a failure means a migration breaks code that
+  # is still live (dropped/renamed column, new NOT NULL without a default...).
+  # Rule: AGENTS.md "Architecture notes that bite" / docs/DEPLOYMENT.md gotchas.
+  # The tag comes from `git describe` rather than the releases API: it needs no
+  # token, ignores draft releases (no git tag until published) and is exactly
+  # what production deploys.
+  schema-compat:
+    name: Schema compat (previous release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # full history + tags for `git describe`
+      - name: Check out previous release with HEAD's migrations
+        id: prev
+        run: tools/schema-compat-prepare.sh "$RUNNER_TEMP/previous-release"
+      # Toolchain setup mirrors .github/actions/pnpm-install, but against the
+      # old tree (its own .nvmrc and lockfile), so it can't use that action.
+      - if: steps.prev.outputs.skip != 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: ${{ steps.prev.outputs.dir }}/.nvmrc
+      - if: steps.prev.outputs.skip != 'true'
+        run: corepack enable && corepack prepare pnpm@9 --activate
+      - if: steps.prev.outputs.skip != 'true'
+        name: Install previous release's dependencies
+        working-directory: ${{ steps.prev.outputs.dir }}
+        run: pnpm install --frozen-lockfile
+      # Same command as the `test` target of apps/api. No test at the old tag
+      # asserts on schema shape (the 0027 dedupe test reads that migration by
+      # name, and migrations are append-only), so nothing is excluded. If a
+      # shape-asserting test ever appears, exclude only that file here, with a
+      # comment, never broadly.
+      - if: steps.prev.outputs.skip != 'true'
+        name: API tests at previous release against HEAD migrations
+        working-directory: ${{ steps.prev.outputs.dir }}
+        run: node_modules/.bin/vitest run --root apps/api
+
   flutter:
     name: Flutter (analyze + format + test)
     runs-on: ubuntu-latest
