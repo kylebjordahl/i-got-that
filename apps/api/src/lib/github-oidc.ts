@@ -193,7 +193,10 @@ async function findKey(kid: string, fetchImpl: typeof fetch, now: number): Promi
     throw new GithubOidcError('no matching key (refetch throttled)');
   }
   lastNetworkFetchAt = now;
-  const res = await fetchImpl(GITHUB_OIDC_JWKS_URL, { redirect: 'error' });
+  // `redirect: 'error'` throws on Workers without the `fetch_redirect_error`
+  // compat flag, so use 'manual' and treat any non-2xx (3xx included) as a
+  // failure: a redirect to a different key source is never followed.
+  const res = await fetchImpl(GITHUB_OIDC_JWKS_URL, { redirect: 'manual' });
   if (!res.ok) throw new GithubOidcError(`jwks fetch failed: ${res.status}`);
   const entry: JwksEntry = { keys: parseJwks(await res.json()), fetchedAt: now };
   memory = entry;
