@@ -262,7 +262,7 @@ Owner steps, once per env (the old `OPS_DASHBOARD_PASSWORD` secret is gone):
    ```bash
    cd apps/api
    pnpm wrangler d1 execute igt-staging    --env staging    --remote --command "select id, email from users"
-   pnpm wrangler d1 execute igt-production --env production --remote --command "select id, email from users"
+   pnpm wrangler d1 execute igt-prod       --env production --remote --command "select id, email from users"
    ```
 
    (Use the `database_name` from `wrangler.jsonc` if yours differs.)
