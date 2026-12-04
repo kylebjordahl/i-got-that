@@ -21,6 +21,9 @@ permissions:
   # workflows are capped by the caller's grant, so deploy.yml's own job-level
   # `id-token: write` only takes effect if it's granted here too.
   id-token: write
+  # For deploy.yml's `post-deploy-check` job (prod-check.yml opens/closes the
+  # `prod-check` issue). Nested reusable jobs are capped by this grant.
+  issues: write
 
 jobs:
   # Safety net: a release should only be cut off a commit that already went green
