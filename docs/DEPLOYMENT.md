@@ -256,8 +256,11 @@ opening `/ops/` gets a short page linking to the app).
 
 Owner steps, once per env (the old `OPS_DASHBOARD_PASSWORD` secret is gone):
 
-1. Sign in to the app in that env with the account you want as operator, then
-   look up its id yourself (you run this; it reads production data):
+1. Sign in to the app in that env with the account you want as operator. Its
+   id is shown at the bottom of the **Me** tab (**User ID**, with a copy
+   button) — that's the easy path, and the only one for Sign in with Apple
+   accounts that hide their email. Alternatively look it up yourself (you run
+   this; it reads production data):
 
    ```bash
    cd apps/api

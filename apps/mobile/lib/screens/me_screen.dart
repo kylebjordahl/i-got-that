@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -36,6 +37,7 @@ class MeScreen extends ConsumerWidget {
     final me = ref.watch(currentMemberProvider).valueOrNull;
     final user = ref.watch(authControllerProvider).user;
     final email = user?['email'] as String? ?? 'you@example.com';
+    final userId = user?['id'] as String?;
     final familyCount = ref.watch(familyInfoProvider).valueOrNull?.count ?? 1;
     final families =
         ref.watch(familiesListProvider).valueOrNull ??
@@ -262,6 +264,10 @@ class MeScreen extends ConsumerWidget {
           const SectionEyebrow('Family logistics', color: AppColors.coral),
           const SizedBox(height: 12),
           _ThreadingCard(),
+        ],
+        if (userId != null) ...[
+          const SizedBox(height: 24),
+          _UserIdRow(userId: userId),
         ],
         const SizedBox(height: 28),
         _SignOutButton(onTap: () => _signOut(context, ref)),
@@ -1036,6 +1042,55 @@ class _SignOutButton extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// The account's id (`users.id`), selectable and copyable. Low-key on purpose:
+/// operators need it for `OPS_OPERATOR_USER_IDS`, and a Sign in with Apple
+/// (hidden email) user has no other way to find it.
+class _UserIdRow extends StatelessWidget {
+  const _UserIdRow({required this.userId});
+
+  final String userId;
+
+  @override
+  Widget build(BuildContext context) {
+    return AppCard(
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('User ID', style: AppText.subtitle),
+                const SizedBox(height: 2),
+                SelectableText(
+                  userId,
+                  style: font(
+                    kBodyFont,
+                    12,
+                    600,
+                    color: AppColors.textMuted,
+                  ).copyWith(fontFamily: 'monospace'),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: 'Copy user ID',
+            icon: const Icon(Icons.copy_rounded, size: 20),
+            color: AppColors.textMuted,
+            onPressed: () async {
+              final messenger = ScaffoldMessenger.of(context);
+              await Clipboard.setData(ClipboardData(text: userId));
+              messenger.showSnackBar(
+                const SnackBar(content: Text('User ID copied')),
+              );
+            },
+          ),
+        ],
       ),
     );
   }
