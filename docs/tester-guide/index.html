@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>I Got That Tester Guide</title>
+<meta name="description" content="What I Got That does, how it decides who is doing what, and how to set it up for the way your family keeps calendars.">
+<style>
+:root{
+  --bg:#fbfaf7; --surface:#ffffff; --ink:#1d2330; --muted:#5b6475; --line:#e4e1d9;
+  --accent:#2f6f5e; --accent-ink:#ffffff; --accent-soft:#e3f0ec;
+  --warn:#8a5a00; --warn-soft:#fdf1d8; --ph:#fff3a8;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){color-scheme:dark;--bg:#14171d; --surface:#1c2028; --ink:#eceef2; --muted:#a2a9b8; --line:#2c323e;
+    --accent:#6fc2aa; --accent-ink:#0f1a16; --accent-soft:#1f2f2a; --warn:#f0c46a; --warn-soft:#2f2713; --ph:#5a4d00;}
+}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#14171d; --surface:#1c2028; --ink:#eceef2; --muted:#a2a9b8; --line:#2c323e;
+    --accent:#6fc2aa; --accent-ink:#0f1a16; --accent-soft:#1f2f2a; --warn:#f0c46a; --warn-soft:#2f2713; --ph:#5a4d00;}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:860px;margin:0 auto;padding:0 20px}
+header.hero{padding:48px 0 28px;border-bottom:1px solid var(--line)}
+.eyebrow{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent);font-weight:700}
+h1{font-size:clamp(34px,6vw,48px);line-height:1.1;margin:.2em 0 .3em;letter-spacing:-.02em}
+.lede{font-size:clamp(18px,2.4vw,20px);color:var(--muted);max-width:660px;margin:0 0 10px}
+.tagline{font-size:15px;color:var(--muted);margin:0}
+nav.toc{display:flex;flex-wrap:wrap;gap:8px 18px;padding:16px 0;font-size:15px;border-bottom:1px solid var(--line)}
+nav.toc a{color:var(--accent);text-decoration:none;font-weight:600}
+section{padding:40px 0 6px}
+h2{font-size:clamp(25px,4vw,32px);line-height:1.2;margin:0 0 .4em;letter-spacing:-.01em;text-wrap:balance}
+h3{font-size:20px;margin:1.6em 0 .3em}
+p{margin:.5em 0 1em}
+.muted{color:var(--muted)}
+.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));margin:18px 0}
+.grid.two{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:16px 18px 8px;break-inside:avoid;min-width:0}
+.card h4{margin:0 0 .3em;font-size:17px}
+.card p{font-size:15.5px;margin:.3em 0 .8em}
+.pattern{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:22px 22px 10px;margin:22px 0;min-width:0}
+.pattern .tag{display:inline-block;font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;background:var(--accent-soft);color:var(--accent);padding:3px 10px;border-radius:99px}
+.pattern h3{margin:.5em 0 .2em;font-size:22px}
+.pattern h4{margin:1.2em 0 .2em;font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.pattern dl{margin:14px 0 6px;display:grid;grid-template-columns:110px 1fr;gap:8px 14px;font-size:16px}
+.pattern dt{font-weight:700;color:var(--muted);font-size:13px;text-transform:uppercase;letter-spacing:.05em;padding-top:3px}
+.pattern dd{margin:0}
+ol.steps{counter-reset:s;list-style:none;padding:0;margin:14px 0}
+ol.steps li{counter-increment:s;position:relative;padding:0 0 14px 44px}
+ol.steps li::before{content:counter(s);position:absolute;left:0;top:0;width:30px;height:30px;border-radius:50%;background:var(--accent);color:var(--accent-ink);font-weight:700;display:grid;place-items:center;font-size:15px}
+ol.steps li ul,.pattern ul,section>ul{margin:.4em 0;padding-left:1.2em}
+.callout{border-left:4px solid var(--accent);background:var(--accent-soft);padding:12px 16px;border-radius:0 10px 10px 0;margin:18px 0;font-size:16px}
+.callout.warn{border-color:var(--warn);background:var(--warn-soft)}
+.tablewrap{overflow-x:auto;margin:10px 0}
+table{border-collapse:collapse;width:100%;font-size:15.5px;margin:0}
+.tablewrap table{min-width:520px}
+th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+details{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 16px;margin:10px 0}
+summary{cursor:pointer;font-weight:700}
+details p{margin:.6em 0 .2em;font-size:16px}
+.ph{background:var(--ph);padding:0 4px;border-radius:4px;font-weight:600}
+footer{padding:36px 0 60px;color:var(--muted);font-size:14px;border-top:1px solid var(--line);margin-top:40px}
+kbd,code{font:14px ui-monospace,Menlo,monospace;background:var(--accent-soft);padding:1px 6px;border-radius:5px}
+a{color:var(--accent)}
+@media (max-width:560px){.pattern dl{grid-template-columns:1fr}.pattern dt{padding-top:0}}
+@media print{
+  :root{--bg:#fff;--surface:#fff;--ink:#111;--muted:#444;--line:#ccc;--accent:#1f5546;--accent-soft:#eef5f2;--ph:#fff3a8}
+  body{font-size:11.5pt}
+  nav.toc{display:none}
+  section{padding-top:24px}
+  h2,h3{break-after:avoid}
+  .pattern,.card,.tablewrap{break-inside:avoid}
+  .tablewrap{overflow:visible}
+  .tablewrap table{min-width:0}
+  .wrap{max-width:none;padding:0}
+  @page{margin:18mm}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <div class="eyebrow">Guide for trusted testers · v0.2</div>
+  <h1>I Got That</h1>
+  <p class="lede">What the app does, how it decides who is doing what, and how to set it up for the way your family keeps calendars.</p>
+  <p class="tagline">One shared calendar for the whole family. Every handoff owned, nothing dropped.</p>
+</header>
+
+<nav class="toc" aria-label="Contents">
+  <a href="#overview">Overview</a>
+  <a href="#terms">Key terms</a>
+  <a href="#tasks">How tasks are made</a>
+  <a href="#setups">Choosing a setup</a>
+  <a href="#walkthroughs">Walkthroughs</a>
+  <a href="#using">Using the app</a>
+  <a href="#trust">Privacy &amp; control</a>
+  <a href="#testing">Testing</a>
+  <a href="#faq">FAQ</a>
+</nav>
+
+<section id="overview">
+  <h2>Overview</h2>
+  <p>I Got That (IGT) coordinates the logistics of a family where more than one adult shares the driving, the school days and the activities. It reads the calendars you already use: the school's, the team's, a shared family calendar, each parent's own. From those it builds one schedule per person, children included. Then it works out which parts of that schedule need an adult, such as a drop-off, a pickup or a recital, and asks someone to take each one.</p>
+  <p>When a caretaker claims a task, it appears on their calendar, with travel time when the event has a place. Anything unclaimed stays in a queue on the Home tab.</p>
+
+  <div class="grid two">
+    <div class="card">
+      <h4>What it does not do</h4>
+      <ul>
+        <li>It does not replace your calendar app. It reads the calendars you choose and writes only to the one you pick for each person, if you pick one.</li>
+        <li>It does not guess. An event it can't place becomes a question for you.</li>
+        <li>It does not use live traffic. Travel time is an estimate from distance.</li>
+        <li>It does not send email on its own. Invites go only to addresses you add and that confirm, and absence emails open in your own mail app.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h4>Where it fits best</h4>
+      <ul>
+        <li>Two or more caretakers who split the handoffs.</li>
+        <li>School calendars that list only closures and early releases.</li>
+        <li>One shared family calendar that has to be split back out per person.</li>
+        <li>A parent whose work calendar can't be shared in detail.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="terms">
+  <h2>Key terms</h2>
+  <div class="grid">
+    <div class="card"><h4>Family and members</h4><p>The family is the shared space. Each person in it is a <b>member</b>. A <b>child</b> is a member who needs a caretaker. A <b>caretaker</b> can claim tasks. An <b>admin</b> manages calendars, rules and roles.</p></div>
+    <div class="card"><h4>Source</h4><p>A calendar IGT reads from: a school link, a team schedule, a shared family calendar, a free/busy work calendar. A source is linked to one or more members.</p></div>
+    <div class="card"><h4>Unified calendar</h4><p>One merged schedule per member, kept inside IGT and shown on the Plan tab. You can also mirror it to a Google or iCloud calendar so it shows up in your calendar app. That is optional, for children as well. A child's mirror can be the same calendar as one of their sources, or a different one.</p></div>
+    <div class="card"><h4>Task</h4><p>A job an event creates: a <b>drop-off</b>, a <b>pickup</b>, or <b>attendance</b>. Tasks can be unclaimed, claimed, or marked not needed.</p></div>
+    <div class="card"><h4>Rules</h4><p>Three kinds, each doing one job. <b>Schedule rules</b> decide what is on a calendar. <b>Task rules</b> decide what an event asks for. <b>Assignment rules</b> decide who takes it. In each list, the first match wins.</p></div>
+    <div class="card"><h4>Decision</h4><p>A question IGT raises when it can't place an event or when two events collide. It appears on Home until someone answers.</p></div>
+  </div>
+</section>
+
+<section id="tasks">
+  <h2>How tasks are made</h2>
+  <p>Two separate questions are answered by two separate sets of rules. Keeping them apart is what makes the result predictable.</p>
+  <div class="grid two">
+    <div class="card"><h4>1. What is on the calendar?</h4><p>Decided by the <b>source type</b> and its <b>schedule rules</b>. Is the school open? Does this event belong to this person?</p></div>
+    <div class="card"><h4>2. What does it ask of us?</h4><p>Decided by <b>task rules</b>. Is it a drop-off and pickup, a place we need to be, or nothing at all?</p></div>
+  </div>
+
+  <h3>The pipeline, one stage at a time</h3>
+  <ol class="steps">
+    <li><strong>Read.</strong> IGT polls each source in the background. <b>Refresh</b> forces a fresh read and bypasses any caching the publisher applies. A source that can't be read shows an error with the reason and keeps retrying.</li>
+    <li><strong>Schedule.</strong> The source type decides what lands on each person's unified calendar:
+      <div class="tablewrap"><table>
+        <tr><th>Source type</th><th>What it means</th><th>What lands</th></tr>
+        <tr><td>Standard</td><td>Events mean what they say.</td><td>Every event, as-is.</td></tr>
+        <tr><td>Exception-only</td><td>Empty on normal days. Lists only closures and changes.</td><td>A baseline school day for each normal weekday, adjusted by your override rules.</td></tr>
+        <tr><td>Shared family calendar</td><td>One calendar holding several people's events.</td><td>Each person keeps the events their "keep" rules match.</td></tr>
+        <tr><td>Free/busy</td><td>A work calendar shared as busy-only.</td><td>Opaque "Busy" blocks. These never create tasks.</td></tr>
+      </table></div>
+      An event IGT can't place becomes a <b>Needs a decision</b> card.</li>
+    <li><strong>Type.</strong> Each event on a person's calendar is checked against that person's <b>task rules</b>, top to bottom. The first match wins. If none matches, the calendar's default applies. A rule produces one of three results:
+      <ul>
+        <li><b>Drop-off + pickup:</b> two tasks. The drop-off is anchored at the event's start and the pickup at its end. Each has a window, 15 minutes unless you change it.</li>
+        <li><b>Attendance:</b> one task spanning the whole event. More than one person can take it.</li>
+        <li><b>No tasks:</b> the event stays on the calendar and generates nothing to claim.</li>
+      </ul>
+      A rule can look at the title, location, description, all of them together, whether the event is all-day, or how long it is. Text can be matched with contains, starts with, equals or a pattern. A rule applies to one calendar or to all of a person's calendars. Each rule shows what it currently catches, previews edits before you save them, and lets you leave a single event out of it.</li>
+    <li><strong>Assign.</strong> Optional <b>assignment rules</b> can claim a task for a caretaker. A rule can name whose task it is, which calendar it came from, drop-off, pickup or attendance, which weekdays, and "every other week". Each rule also shows what it would claim, and a single task can be left out. Without a match, the task waits on Home as <b>Needs an owner</b>.</li>
+    <li><strong>Claim.</strong> Claiming places a copy on each claimer's calendar. That copy never spawns tasks of its own, so nothing loops.</li>
+  </ol>
+
+  <h3>Defaults</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Situation</th><th>What you get</th></tr>
+    <tr><td>A calendar you add as a source</td><td>Drop-off + pickup, 15-minute windows.</td></tr>
+    <tr><td>An event you add by hand to someone's own calendar</td><td>Attendance.</td></tr>
+    <tr><td>Events for a child</td><td>Tasks are generated.</td></tr>
+    <tr><td>Events for an adult caretaker</td><td>No tasks by default, so a parent's meetings don't fill the queue. Each person has a "Family logistics" switch to change this.</td></tr>
+    <tr><td>Busy blocks and claimed copies</td><td>Never generate tasks.</td></tr>
+  </table></div>
+
+  <h3>When things change</h3>
+  <ul>
+    <li>If an event moves, its tasks move with it, claimed or not.</li>
+    <li>If an unclaimed task's event disappears, the task disappears. <b>A task someone has already claimed stays</b> until they release it. If the school cancels a day you've claimed, release the pickup yourself.</li>
+    <li>Changing a task's type by hand, or marking it not needed, is kept on later syncs. Marking every task on an event not needed offers to turn that into a "No tasks" rule.</li>
+    <li>Claiming or unassigning by hand always beats an assignment rule.</li>
+  </ul>
+</section>
+
+<section id="setups">
+  <h2>Choosing a setup</h2>
+  <p>You don't need to reorganise your calendars first. Find the closest match. You can mix setups and change them later.</p>
+  <div class="tablewrap"><table>
+    <tr><th>If you have</th><th>Use</th><th>See</th></tr>
+    <tr><td>A separate calendar for each child, and each adult</td><td>A standard source per person</td><td>Walkthrough 1</td></tr>
+    <tr><td>A school calendar that lists only closures and early release</td><td>An exception-only source with a baseline</td><td>Walkthrough 2</td></tr>
+    <tr><td>One calendar everybody adds to</td><td>A standard source with "Route events per person"</td><td>Walkthrough 3</td></tr>
+    <tr><td>Some of each</td><td>Combine the above. A source can serve several people, and a person can have several sources.</td><td>Setup C below</td></tr>
+    <tr><td>Two caretakers splitting the load</td><td>Assignment rules</td><td>Setup E below</td></tr>
+    <tr><td>A work calendar you can only share as busy/free</td><td>A free/busy source</td><td>Setup F below</td></tr>
+  </table></div>
+
+  <div class="pattern">
+    <span class="tag">Setup C</span>
+    <h3>A mix of shared and personal calendars</h3>
+    <dl>
+      <dt>You have</dt><dd>A shared family calendar for the kids' activities, plus calendars each person keeps for themselves.</dd>
+      <dt>You do</dt><dd>Route the shared one (walkthrough 3) and add the personal ones as ordinary sources (walkthrough 1).</dd>
+      <dt>You get</dt><dd>One merged view per person. When two sources overlap, you can drag them to set which one wins. Anything you add by hand outranks a feed.</dd>
+    </dl>
+  </div>
+
+  <div class="pattern">
+    <span class="tag">Setup E</span>
+    <h3>Two or more caretakers splitting the load</h3>
+    <dl>
+      <dt>You have</dt><dd>Two adults with different availability, who want the routine handoffs settled without negotiation.</dd>
+      <dt>You do</dt><dd>Add both as caretakers. Add assignment rules, for example "Chris takes Maya's pickups on Tuesdays and Thursdays" or "Dana takes every other Wednesday".</dd>
+      <dt>You get</dt><dd>Matching tasks are claimed automatically. Anything else waits on Home. A claim or release by hand always overrides a rule, and a one-off can be left out of a rule.</dd>
+    </dl>
+    <p class="muted">A grandparent or a nanny who won't install the app can still receive calendar invites by email. See "Using the app".</p>
+  </div>
+
+  <div class="pattern">
+    <span class="tag">Setup F</span>
+    <h3>A work calendar you can't, or won't, share in detail</h3>
+    <dl>
+      <dt>You have</dt><dd>A Google Workspace calendar full of confidential meetings.</dd>
+      <dt>You do</dt><dd>In Google's sharing settings, share it with your personal Google account as <b>"See only free/busy (hide details)"</b>. Then add it to your member as a free/busy source.</dd>
+      <dt>You get</dt><dd>Plain "Busy" blocks on your unified calendar. Titles, attendees and locations never reach IGT, because Google removes them before they leave. Unshare the calendar at work and IGT stops reading it. You can also say where that busy time is spent, such as "the office", which helps travel time.</dd>
+    </dl>
+  </div>
+</section>
+
+<section id="walkthroughs">
+  <h2>Walkthroughs</h2>
+  <p>The same family of four in each: <b>Dana</b> and <b>Chris</b> (caretakers), <b>Maya</b> (9) and <b>Leo</b> (6). Names, times and places are examples.</p>
+
+  <div class="pattern">
+    <span class="tag">Walkthrough 1</span>
+    <h3>A calendar for each family member</h3>
+    <p>Maya's activities live on a Google calendar called "Maya", Leo's on one called "Leo". Dana and Chris each have their own calendar.</p>
+    <h4>Set up</h4>
+    <ol class="steps">
+      <li>Add Maya and Leo as members who need a caretaker. Add Dana and Chris as caretakers.</li>
+      <li>On <b>Me</b>, connect the calendar accounts you use.</li>
+      <li>On Maya, <b>Add a calendar</b>: choose "Maya" and leave it as <b>Standard</b>. Do the same for Leo and "Leo".</li>
+      <li>Open Maya's <b>Task rules</b> and add one: <i>title matches <code>/recital|performance|game|party/i</code> → attendance</i>. Everything else keeps the default, drop-off + pickup.</li>
+      <li>Optional: add an <b>assignment rule</b> so Chris takes Maya's pickups on Tuesdays and Thursdays.</li>
+      <li>Optional: choose a calendar to mirror each child's merged schedule to. It can be one of their sources or a separate calendar, and children can skip it. Plan shows their schedule either way. Dana and Chris usually pick their main calendar, so claimed tasks appear where they already look.</li>
+    </ol>
+    <h4>What the pipeline does</h4>
+    <div class="tablewrap"><table>
+      <tr><th>Event</th><th>Task rule</th><th>Tasks</th></tr>
+      <tr><td>Maya · Soccer, Tue 4:00–5:30 pm, Field 3</td><td>No match, so the default</td><td>Drop-off 4:00 (window to 4:15) and pickup 5:30 (window to 5:45). The assignment rule gives Chris the pickup. The drop-off waits on Home.</td></tr>
+      <tr><td>Maya · Piano recital, Thu 6:00–7:00 pm</td><td>Matches "recital", so attendance</td><td>One attendance task, 6:00–7:00. Dana and Chris can both take it.</td></tr>
+      <tr><td>Leo · Swim, Sat 9:00–10:00 am</td><td>Leo has no rules, so the default</td><td>Drop-off 9:00 and pickup 10:00, both unclaimed.</td></tr>
+      <tr><td>Dana · Team meeting, Wed 2:00–3:00 pm</td><td>Adults don't generate tasks</td><td>None.</td></tr>
+    </table></div>
+    <h4>What you'll see</h4>
+    <p>Home lists the three unclaimed tasks. Opening the soccer drop-off and choosing <b>Claim for myself</b> puts it on your calendar, starting early by the estimated drive.</p>
+    <div class="callout warn"><strong>Watch for:</strong> a reminder like "Library books due" on a child's calendar also asks for a drop-off and pickup, because that is the default. Mark its tasks not needed and the app offers to make that a "No tasks" rule, so it doesn't come back.</div>
+  </div>
+
+  <div class="pattern">
+    <span class="tag">Walkthrough 2</span>
+    <h3>A baseline school day with exceptions only</h3>
+    <p>Maya's school publishes a calendar that lists only the unusual days. Nothing appears on it for a normal Monday.</p>
+    <h4>Set up</h4>
+    <ol class="steps">
+      <li>On Maya, <b>Add a calendar</b>, paste the school's link and choose <b>Exception-only</b>.</li>
+      <li>Set the <b>baseline</b>: Monday to Friday, 8:30 am–2:45 pm, at Maple Elementary. Pin the place so travel time works.</li>
+      <li>Add <b>override rules</b>, in this order:
+        <ul>
+          <li>title matches <code>/no school|closed|break|holiday/i</code> → <b>cancel day</b></li>
+          <li>title contains "Early" → <b>modify day</b>, ending 12:00</li>
+          <li>title contains "Community Dinner" → <b>add event</b>, leaving the school day as it is</li>
+        </ul></li>
+      <li>Open this calendar's <b>Task rules</b>. Keep the default as drop-off + pickup and add: <i>title matches <code>/community dinner|field trip/i</code> → attendance</i>.</li>
+    </ol>
+    <h4>What the pipeline does</h4>
+    <div class="tablewrap"><table>
+      <tr><th>Day</th><th>School's calendar says</th><th>Calendar shows</th><th>Tasks</th></tr>
+      <tr><td>Mon, Tue</td><td>Nothing</td><td>School 8:30–2:45 (from the baseline)</td><td>Drop-off 8:30, pickup 2:45</td></tr>
+      <tr><td>Wed</td><td>"Early Release"</td><td>School 8:30–12:00</td><td>Drop-off 8:30, pickup 12:00</td></tr>
+      <tr><td>Thu</td><td>"No School – Teacher Inservice"</td><td>No school day</td><td>None</td></tr>
+      <tr><td>Fri</td><td>"Community Dinner 5:30–7:00 pm"</td><td>School 8:30–2:45 <em>and</em> the dinner</td><td>Drop-off and pickup for school, plus one attendance task for the dinner</td></tr>
+      <tr><td>Dec 22–Jan 2</td><td>"Winter Break" (multi-day)</td><td>Every weekday in the span is cancelled</td><td>None</td></tr>
+      <tr><td>Any day</td><td>"Picture Day"</td><td>The normal school day stays</td><td>A <b>Needs a decision</b> card: "No rule matched. What should this generate?"</td></tr>
+    </table></div>
+    <h4>What you'll see</h4>
+    <p>When two items hit the same day, the rule higher in the list wins. For a decision card, you can accept the event onto Maya's calendar (adjusting its times if you like) or dismiss it. An accepted event is typed by the task rules like any other.</p>
+    <p>If the school changes its hours from a certain date, such as after-care starting, schedule the new baseline hours for that date. If only one day differs, such as "Tuesday I'm picking her up at 1:00", set <b>This day's hours</b> from that day's event. You don't need to invent a calendar event for it.</p>
+    <div class="callout warn"><strong>Watch for:</strong> if you've already claimed Thursday's pickup and the school then announces a closure, the day disappears but your claimed pickup does not. Release it. Unclaimed tasks clean themselves up.</div>
+  </div>
+
+  <div class="pattern">
+    <span class="tag">Walkthrough 3</span>
+    <h3>One shared family calendar, routed to each person</h3>
+    <p>Everything goes on a single calendar called "Family". Titles usually include a name.</p>
+    <h4>Set up</h4>
+    <ol class="steps">
+      <li>On Maya, <b>Add a calendar</b>: choose "Family" and leave it as <b>Standard</b>. On Leo, Dana and Chris, link that same calendar rather than adding it again.</li>
+      <li>On any one copy of the calendar, turn on <b>Route events per person</b>. This is a setting on the calendar itself, so it applies to everyone linked to it.</li>
+      <li>On each person's copy, add a <b>keep</b> rule. Maya's: <i>title contains "Maya" → keep it on Maya's calendar</i>. Leo's: contains "Leo". Dana's and Chris's: title matches <code>/dana|mom|parents/i</code> and <code>/chris|dad|parents/i</code>.</li>
+      <li>Add task rules to each child's copy, as in walkthrough 1. Typing is decided per person, on their own copy of the calendar.</li>
+    </ol>
+    <h4>What the pipeline does</h4>
+    <div class="tablewrap"><table>
+      <tr><th>Event on "Family"</th><th>Who keeps it</th><th>Result</th></tr>
+      <tr><td>Soccer – Maya, Tue 4:00–5:30 pm</td><td>Maya</td><td>On Maya's calendar only. Maya's task rules make the drop-off and pickup.</td></tr>
+      <tr><td>Dentist – Maya + Leo, Wed 3:00 pm</td><td>Maya and Leo (both rules match)</td><td>On both calendars. Each child gets their own set of tasks, so one person can claim both.</td></tr>
+      <tr><td>Parent-teacher night – Parents, Thu 6:00 pm</td><td>Dana and Chris</td><td>On both adults' calendars. No tasks, because adults don't generate them by default.</td></tr>
+      <tr><td>Grandma visits</td><td>Nobody</td><td>A <b>Needs a decision</b> card: "Whose is this?"</td></tr>
+    </table></div>
+    <h4>What you'll see</h4>
+    <p>The "Whose is this?" card is one card for the whole family. Tick everyone it belongs to and it lands on each of their calendars. Optionally make it a rule, and a keep rule for matching events is added for each person you chose (family admins only), so it doesn't ask again.</p>
+    <div class="callout warn"><strong>Watch for:</strong> routing runs on what the event says. A bare "Soccer" matches nobody, and "Maya's dentist" and "Leo's dentist" are two separate events. Rules can also match on location or description, for example <code>location contains "Field 3"</code>.</div>
+  </div>
+</section>
+
+<section id="using">
+  <h2>Using the app</h2>
+  <div class="grid">
+    <div class="card"><h4>Home</h4><p>What needs you: <b>Double-booked</b> conflicts, <b>Needs a decision</b> cards, and <b>Needs an owner</b> tasks to claim.</p></div>
+    <div class="card"><h4>Plan</h4><p>The calendar view. See any member's day: events, tasks and who owns what. Filter by person or show completed work.</p></div>
+    <div class="card"><h4>Family</h4><p>Members, their calendars and sources, task rules, assignment rules, email invites, and invite codes for adding a partner.</p></div>
+    <div class="card"><h4>Me</h4><p>Your sign-in methods, connected calendar accounts and notification schedules.</p></div>
+  </div>
+
+  <h3>Getting started</h3>
+  <ol class="steps">
+    <li>Sign in and create your family.</li>
+    <li>Add the people. Add everyone now, or just yourself and the rest later.</li>
+    <li>Connect the calendar accounts you use. Google opens its own sign-in page, and iCloud uses an app-specific password. IGT never sees your main password.</li>
+    <li>For each child, add their sources. For each adult, choose where claimed tasks should land if you want them in your calendar app.</li>
+    <li>Invite a partner with an invite code. The heavy setup is already done by then.</li>
+  </ol>
+
+  <h3>Working with a task</h3>
+  <p>Open any task to <b>claim it for yourself</b>, <b>assign it</b> to someone, <b>return it</b> to the queue, or <b>mark it not needed</b>. Attendance tasks can have several people on them. You can switch an event between drop-off + pickup and attendance, and set your own travel time.</p>
+
+  <h3>Things you'll run into</h3>
+  <ul>
+    <li><b>Needs a decision.</b> Either a school-style event no rule recognises ("what should this generate?"), or an event on a shared calendar nobody keeps ("whose is this?"). Answer once, and optionally save the answer as a rule.</li>
+    <li><b>Double-booked.</b> When one person has overlapping events, you're shown both. If a long school day contains an appointment, you can <b>split</b> the day: drag the handles to set the pickup and drop-off times. Claims carry over when a split keeps the same start or end time, and are released back to the queue when it doesn't. Or <b>ignore</b> the conflict and keep both.</li>
+    <li><b>This day's hours.</b> Change the hours of one school day from its event, without adding a calendar event. This works for a day you haven't already split with a conflict, and it can't bring back a cancelled day.</li>
+    <li><b>Travel time.</b> Give an event a place and claimed tasks show a travel block on the claimer's calendar, estimated from where they are coming from. Set your own number if the estimate is off. Apple Calendar draws the travel block today.</li>
+    <li><b>Notifications.</b> Set one or more schedules, such as an "Evening brief", covering a span of days and the things you want to hear about. "Only when there is something" keeps clear days silent. The app icon badge counts what still needs you.</li>
+    <li><b>Email invites.</b> For people who won't install the app, add an <b>email output</b>: they receive calendar invites for the slice you choose (claimed tasks, a child's schedule, or busy blocks). The address must confirm first, every message has an unsubscribe link, and you can mask event details behind a title of your choice.</li>
+    <li><b>Email school.</b> When a resolved conflict takes a child out of part of a school day, the app can draft an absence email to the school's address. It opens in your mail app and you send it. The app asks whether you sent it, and offers an update if the times change. An admin turns it on per school by adding an address.</li>
+  </ul>
+</section>
+
+<section id="trust">
+  <h2>Privacy and control</h2>
+  <div class="tablewrap"><table>
+    <tr><th>Question</th><th>Answer</th></tr>
+    <tr><td>Does IGT see my password?</td><td>No. Sign-in happens on Google's or Apple's own page. Calendar credentials are encrypted and never sent back to the app.</td></tr>
+    <tr><td>Will it change my existing calendars?</td><td>It writes only to the one calendar you pick for each person, and only if you pick one. Events it creates are tagged so it never re-imports its own output.</td></tr>
+    <tr><td>Can my partner see my private appointments?</td><td>A member linked to a different user keeps their calendar target private, even from family admins. Work calendars come in as free/busy only.</td></tr>
+    <tr><td>Who can change what?</td><td>Sources, family structure and roles are admin-only. Caretakers claim and complete tasks.</td></tr>
+    <tr><td>What if I disagree with it?</td><td>Anything added by hand outranks a feed, and claiming or unassigning by hand outranks a rule.</td></tr>
+    <tr><td>What if a source stops working?</td><td>It shows an error with the reason and keeps retrying. If a calendar account needs signing in again, you get a prompt to reconnect.</td></tr>
+    <tr><td>Can I remove everything?</td><td>Yes. Deleting a member or the family permanently deletes its data, and the next sync removes the copies IGT made.</td></tr>
+  </table></div>
+</section>
+
+<section id="testing">
+  <h2>Testing</h2>
+  <p>Pick the setup that matches your family and use it for a real week. These are the questions we care about most:</p>
+  <ol class="steps">
+    <li><strong>Setup.</strong> Where did you get stuck or have to guess? How long did it take?</li>
+    <li><strong>Trust.</strong> Did the tasks match reality? Any missed or invented events?</li>
+    <li><strong>The handoff.</strong> Did claiming something change who showed up?</li>
+    <li><strong>The odd days.</strong> Early release, a cancelled practice, a double-booking. Did it cope?</li>
+  </ol>
+
+  <div class="callout warn">
+    <strong>This is a pre-release build.</strong> Things will be rough and data may be reset between builds. Don't rely on it as your only reminder yet, and keep your existing calendars as they are.
+  </div>
+
+  <h3>Known rough edges</h3>
+  <ul>
+    <li>A claimed task stays when its event is cancelled until you release it.</li>
+    <li>Every event on a child's source calendar asks for a drop-off and pickup unless a rule says otherwise.</li>
+    <li>Travel time is an estimate from distance, with no traffic.</li>
+  </ul>
+
+  <h3>Getting access</h3>
+  <div class="tablewrap"><table>
+    <tr><th>Platform</th><th>How</th></tr>
+    <tr><td>iPhone</td><td><span class="ph">[TestFlight link or instructions]</span></td></tr>
+    <tr><td>Android</td><td><span class="ph">[Play internal-testing link or instructions]</span></td></tr>
+    <tr><td>Web</td><td><span class="ph">[staging URL]</span></td></tr>
+  </table></div>
+
+  <h3>Telling us what happened</h3>
+  <p>Send feedback to <span class="ph">[email / form / group chat]</span>. Screenshots help most. Say which setup you used, and whether something went wrong or something was missing. If something looks wrong, tell us before you fix it, so we can see it.</p>
+</section>
+
+<section id="faq">
+  <h2>FAQ</h2>
+  <details><summary>Do I need to change how my family uses calendars?</summary><p>No. Start with what you have. See "Choosing a setup".</p></details>
+  <details><summary>Does a child need an output calendar?</summary><p>No. Every member's schedule lives inside IGT and shows on Plan. Mirroring it to a Google or iCloud calendar is optional, and a child's mirror can be the same calendar as one of their sources or a different one.</p></details>
+  <details><summary>Which calendar apps work?</summary><p>Google Calendar, and iCloud via an app-specific password. School, team and other subscription calendars (an .ics link) can be added as inputs.</p></details>
+  <details><summary>Do my kids need accounts?</summary><p>No. Children are members with a calendar of their own. Only adults who claim tasks need to log in.</p></details>
+  <details><summary>Why did it ask me about an event instead of handling it?</summary><p>Because guessing wrong about a pickup is worse than asking. Answer once and you can save it as a rule.</p></details>
+  <details><summary>How fast does it update?</summary><p>Sources are polled in the background, and Refresh pulls them on demand.</p></details>
+  <details><summary>Can two people claim the same pickup?</summary><p>No. A drop-off or pickup is one person's trip. Attendance tasks, such as a recital, can have several people.</p></details>
+  <details><summary>A task is wrong. What now?</summary><p>Open it. You can change its type, mark it not needed, or change who has it. If a whole kind of event is mistyped, fix it in that source's task rules.</p></details>
+  <details><summary>How do I leave the test?</summary><p>Tell us, and delete your family in the app if you'd like the data removed.</p></details>
+</section>
+
+<footer>
+  I Got That tester guide, v0.2. Pre-release; features and wording may change. Print this page to save it as a PDF.
+</footer>
+
+</div>
+</body>
+</html>
