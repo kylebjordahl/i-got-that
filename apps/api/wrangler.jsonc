@@ -180,7 +180,7 @@
                 // users.id of each person allowed into /ops with a normal app
                 // sign-in (comma-separated; non-secret). Empty => no human access.
                 // See docs/DEPLOYMENT.md (OPS_OPERATOR_USER_IDS).
-                "OPS_OPERATOR_USER_IDS": "",
+                "OPS_OPERATOR_USER_IDS": "3a36906e-aa35-48ae-b227-f480525c68ac",
             },
             // Each host routes to this Worker (custom_domain provisions DNS + cert;
             // the zone must be on Cloudflare). The Worker picks what to serve from
