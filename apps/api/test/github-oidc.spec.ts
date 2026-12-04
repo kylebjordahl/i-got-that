@@ -95,8 +95,14 @@ async function sign(
 /** fetch stub serving whichever key set `current()` returns; counts JWKS hits. */
 function jwksFetch(current: () => TestKey[]) {
   const calls: string[] = [];
-  const impl = (async (url: RequestInfo | URL) => {
+  const impl = (async (url: RequestInfo | URL, init?: RequestInit) => {
     calls.push(String(url));
+    // Workers reject redirect: 'error' unless the fetch_redirect_error compat
+    // flag is set (which we deliberately don't enable), so a stub that accepts
+    // it hides a production-only failure.
+    if (init?.redirect !== undefined && init.redirect !== 'follow' && init.redirect !== 'manual') {
+      throw new TypeError(`Invalid redirect value: ${String(init.redirect)}`);
+    }
     if (String(url) !== GITHUB_OIDC_JWKS_URL) return new Response('nope', { status: 404 });
     return Response.json({ keys: current().map((k) => k.jwk) });
   }) as typeof fetch;
@@ -290,6 +296,29 @@ describe('verifyGithubOidcToken', () => {
       await expect(
         verifyGithubOidcToken(await sign(key, goodClaims()), config, { fetchImpl: impl }),
       ).rejects.toThrow();
+    });
+
+    it('rejects a 3xx JWKS response instead of following it', async () => {
+      const impl = (async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: 'https://evil.example/jwks' },
+        })) as typeof fetch;
+      await expect(
+        verifyGithubOidcToken(await sign(key, goodClaims()), config, { fetchImpl: impl }),
+      ).rejects.toThrow(/jwks fetch failed: 302/);
+    });
+
+    it("only uses a redirect mode Workers accepts ('follow' or 'manual')", async () => {
+      const inits: (RequestInit | undefined)[] = [];
+      const { impl } = jwksFetch(() => [key]);
+      const spy = (async (url: RequestInfo | URL, init?: RequestInit) => {
+        inits.push(init);
+        return impl(url, init);
+      }) as typeof fetch;
+      await verifyGithubOidcToken(await sign(key, goodClaims()), config, { fetchImpl: spy });
+      expect(inits).toHaveLength(1);
+      expect(['follow', 'manual']).toContain(inits[0]?.redirect);
     });
   });
 });
