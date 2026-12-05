@@ -24,10 +24,8 @@ deploy went green for the release commit before deploying
 After the Worker deploys, **staging** runs the Playwright smoke suite
 (`apps/smoke`, the `smoke-staging` job in `deploy.yml`) against
 `app.staging.igt.fyi`; a red smoke fails the staging run. Production's `verify`
-then also requires that staging run (smoke included) to have **finished at least
-60 minutes ago**, so a release can't go out minutes after staging last changed.
-If it's too soon, `verify` fails with the time after which to retry (re-run the
-workflow). See "Smoke tests and the production check" below (§14).
+requires that staging run (smoke included) to have succeeded; there is no
+minimum age, since the production canary ramp supplies the soak. See "Smoke tests and the production check" below (§14).
 
 Wrangler owns the Worker **code + bindings** (`apps/api/wrangler.jsonc`);
 Terraform owns the **durable infra** (the D1 database today; Queues / Email
@@ -1218,8 +1216,7 @@ Notes:
   the same next-version guess the `version` job (`deploy.yml`) computed for
   that run's staging TestFlight build (Conventional Commits since the last
   real tag — see §8) and targeting the commit that just passed staging. So
-  when staging looks good (smoke green, and at least 60 minutes since that
-  run finished — `verify` enforces both): **Releases → open the existing draft (already
+  when staging looks good (smoke green — `verify` enforces it): **Releases → open the existing draft (already
   correctly tagged and targeted) → Publish**. That fires `Deploy production`,
   which waits for your approval (if you set required reviewers) before
   ramping. Publishing is the only manual step — nothing to hand-type, and
