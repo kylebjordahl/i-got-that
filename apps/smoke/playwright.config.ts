@@ -1,5 +1,5 @@
 import { defineConfig, devices } from '@playwright/test';
-import { smokeConfig, versionOverrideHeaders } from './support/env.js';
+import { smokeConfig } from './support/env.js';
 
 const cfg = smokeConfig();
 
@@ -18,8 +18,10 @@ export default defineConfig({
   ],
   use: {
     baseURL: cfg.baseUrl,
-    // Applies to the browser and to the `request` fixture alike.
-    extraHTTPHeaders: versionOverrideHeaders(cfg.workerName, cfg.versionId),
+    // No `extraHTTPHeaders` here on purpose: that would attach the version
+    // override to every browser request, including cross-origin ones (gstatic
+    // CanvasKit/fonts), whose CORS preflight then fails. support/fixtures.ts
+    // sends it on API requests and, in the browser, only to the target origins.
     trace: 'retain-on-failure',
   },
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],

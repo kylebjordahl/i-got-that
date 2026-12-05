@@ -15,7 +15,7 @@ inputs:
     required: true
   version-id:
     description: >-
-      Optional Worker version id; pins every request to that version via the
+      Optional Worker version id; pins API requests, and browser requests to the target origins, to that version via the
       Cloudflare-Workers-Version-Overrides header (it must be in the current
       deployment, even at 0%). Empty means no override.
     required: false
