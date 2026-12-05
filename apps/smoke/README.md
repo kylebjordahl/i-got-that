@@ -20,9 +20,16 @@ SMOKE_SITE_URL=https://www.staging.igt.fyi \
 | `SMOKE_BASE_URL` | yes | App host, e.g. `https://app.staging.igt.fyi` |
 | `SMOKE_SITE_URL` | yes | Public site host, e.g. `https://www.staging.igt.fyi` |
 | `SMOKE_WORKER_NAME` | with a version id | `igt-api-staging` / `igt-api-production` |
-| `SMOKE_VERSION_ID` | no | Pin every request (API and browser) to one Worker version via `Cloudflare-Workers-Version-Overrides: <worker>="<id>"`. Only honoured while that version is in the current deployment, even at 0%. |
+| `SMOKE_VERSION_ID` | no | Pin requests to one Worker version via `Cloudflare-Workers-Version-Overrides: <worker>="<id>"`. Sent on every API-context request, and in the browser only on requests to the `SMOKE_BASE_URL` / `SMOKE_SITE_URL` origins (see below). Only honoured while that version is in the current deployment, even at 0%. |
 | `SMOKE_OIDC_AUDIENCE` | for auth specs | `igt-smoke-staging` / `igt-smoke-production` |
 | `SMOKE_API_PREFIX` | no | Defaults to `/api`. Set to the empty string for a bare `wrangler dev`, which serves the API at the root. |
+
+The override is deliberately **not** set via Playwright's `extraHTTPHeaders`:
+that would add a non-safelisted header to every browser request, including
+third-party ones (Flutter's CanvasKit and fonts from gstatic), whose CORS
+preflight fails and keeps the app from booting. `support/fixtures.ts` sends it
+on the `request` / bearer API contexts, and routes it onto browser requests
+for the target origins only.
 
 Chromium only. CI retries once; reports are `test-results/junit.xml` and
 `playwright-report/` (both gitignored).

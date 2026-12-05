@@ -33,7 +33,33 @@ async function bearerContext(envName: string, skip: (reason: string) => void) {
   });
 }
 
+/** Origins (scheme + host) the Worker version override may be sent to. */
+const targetOrigins = new Set([cfg.baseUrl, cfg.siteUrl].map((u) => new URL(u).origin));
+
 export const test = base.extend<Fixtures>({
+  // The `request` fixture is Node-side, so every request is ours: send the
+  // override on all of them.
+  request: async ({}, use) => {
+    const ctx = await pwRequest.newContext({
+      baseURL: cfg.baseUrl,
+      extraHTTPHeaders: versionOverrideHeaders(cfg.workerName, cfg.versionId),
+    });
+    await use(ctx);
+    await ctx.dispose();
+  },
+  // The browser also loads third-party assets (CanvasKit, fonts) whose servers
+  // reject a CORS preflight for a non-safelisted header, so add the override
+  // only to requests for the target origins.
+  context: async ({ context }, use) => {
+    const headers = versionOverrideHeaders(cfg.workerName, cfg.versionId);
+    if (Object.keys(headers).length > 0) {
+      await context.route(
+        (url) => targetOrigins.has(url.origin),
+        (route) => route.continue({ headers: { ...route.request().headers(), ...headers } }),
+      );
+    }
+    await use(context);
+  },
   smokeApi: async ({}, use, testInfo) => {
     const ctx = await bearerContext(SESSION_ENV, (r) => testInfo.skip(true, r));
     await use(ctx);
