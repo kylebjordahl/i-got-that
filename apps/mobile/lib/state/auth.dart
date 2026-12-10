@@ -29,8 +29,17 @@ const apiBaseUrl = String.fromEnvironment(
 /// --dart-define=GOOGLE_SERVER_CLIENT_ID=...
 const _googleServerClientId = String.fromEnvironment('GOOGLE_SERVER_CLIENT_ID');
 
+/// Must cover everything the API's Google provider uses (`SCOPE` in
+/// apps/api/src/lib/google-oauth.ts): `calendar.readonly` is what lets the
+/// "pick a calendar" list work, `calendar.freebusy` backs busy-mode feeds. The
+/// `serverAuthCode` is only good for the scopes asked for here.
 final _googleSignIn = GoogleSignIn(
-  scopes: ['email', 'https://www.googleapis.com/auth/calendar.events'],
+  scopes: [
+    'email',
+    'https://www.googleapis.com/auth/calendar.events',
+    'https://www.googleapis.com/auth/calendar.readonly',
+    'https://www.googleapis.com/auth/calendar.freebusy',
+  ],
   serverClientId: _googleServerClientId.isEmpty ? null : _googleServerClientId,
 );
 
@@ -78,11 +87,11 @@ String _generateNonce([int length = 32]) {
   ).join();
 }
 
-/// The token from an emailed magic link, or null: `…/app/#magic=TOKEN`
-/// (sign in) or `…/app/#link-email=TOKEN` (add a login method — only ever
+/// The token from an emailed magic link, or null: `…/#magic=TOKEN`
+/// (sign in) or `…/#link-email=TOKEN` (add a login method — only ever
 /// attaches to the signed-in account). Web reads it from the launch fragment
 /// in [AuthController]; native gets the same URL from `app_links` (iOS
-/// Universal Links cover `/app/*`).
+/// Universal Links cover the app host).
 ({String token, bool linkOnly})? magicTokenFromUri(Uri uri) {
   if (uri.fragment.isEmpty) return null;
   final params = Uri.splitQueryString(uri.fragment);
@@ -228,19 +237,19 @@ class AuthController extends StateNotifier<AuthState> {
   }
 
   /// Web: begin Sign in with Apple by navigating to the API's redirect endpoint;
-  /// Apple sends the browser back to `/app/#session=…`, picked up on reload by
+  /// Apple sends the browser back to `/#session=…`, picked up on reload by
   /// [_restore].
   void loginWithApple() => startWebRedirect('$apiBaseUrl/auth/apple/start');
 
   /// Web: link Sign in with Apple to the *current* user (rather than logging in
   /// afresh). The session cookie rides along on the redirect, so the callback
   /// threads Apple onto this account and sends the browser back to
-  /// `/app/#linked=apple`. Native uses [linkWithAppleNative].
+  /// `/#linked=apple`. Native uses [linkWithAppleNative].
   void linkWithApple() =>
       startWebRedirect('$apiBaseUrl/auth/apple/start?link=1');
 
   /// Web: begin Sign in with Google by navigating to the API's redirect
-  /// endpoint. Google sends the browser back to `/app/#session=…` (picked up on
+  /// endpoint. Google sends the browser back to `/#session=…` (picked up on
   /// reload by [_restore]); the same consent grants calendar access, so the
   /// user's Google Calendar is connected automatically as part of logging in.
   void loginWithGoogle() => startWebRedirect('$apiBaseUrl/auth/google/start');
@@ -248,9 +257,17 @@ class AuthController extends StateNotifier<AuthState> {
   /// Web: connect a Google Calendar to the *current* user (regardless of how
   /// they signed in). The `igt_session` cookie rides along on the redirect, so
   /// the callback threads Google onto this account and connects the calendar,
-  /// then sends the browser back to `/app/#connected=google`.
+  /// then sends the browser back to `/#connected=google`.
   void connectGoogleCalendar() =>
       startWebRedirect('$apiBaseUrl/auth/google/start?link=1');
+
+  /// Web: renew the grant of one existing Google account (its refresh token
+  /// expired or was revoked). Same redirect as [connectGoogleCalendar], but
+  /// `account` tells the callback which row to renew — older accounts have no
+  /// email on record, so the consent alone can't identify them.
+  void reconnectGoogleCalendar(String accountId) => startWebRedirect(
+    '$apiBaseUrl/auth/google/start?link=1&account=${Uri.encodeQueryComponent(accountId)}',
+  );
 
   /// Native (iOS): request an Apple ID credential from the OS sheet and post
   /// its identity token (+ the raw nonce behind the digest Apple echoed back)
@@ -343,6 +360,9 @@ class AuthController extends StateNotifier<AuthState> {
   /// user dismissed it.
   Future<({String idToken, String? serverAuthCode})?>
   _requestGoogleIdentity() async {
+    // google_sign_in remembers the last account and, on Android, silently
+    // reuses it — so without this the account chooser never appears again.
+    await _forgetGoogleAccount();
     final account = await _googleSignIn.signIn();
     if (account == null) return null; // user dismissed the sheet
     final auth = await account.authentication;
@@ -454,10 +474,24 @@ class AuthController extends StateNotifier<AuthState> {
     await _clearLocalSession();
   }
 
+  /// Clear google_sign_in's cached account (native only) so the next Google
+  /// sign-in shows the account chooser. Best-effort.
+  Future<void> _forgetGoogleAccount() async {
+    if (kIsWeb) return;
+    try {
+      await _googleSignIn.signOut();
+    } catch (_) {
+      // Nothing cached or plugin unavailable — sign-in proceeds regardless.
+    }
+  }
+
   /// Drop the persisted session token (native only) and reset to signed-out.
   /// Best-effort — a Keychain delete failure still clears the in-memory state.
   Future<void> _clearLocalSession() async {
     if (!kIsWeb) {
+      // Not awaited: nothing depends on it finishing, and a slow or absent
+      // plugin must never hold up signing out.
+      unawaited(_forgetGoogleAccount());
       try {
         await _storage.delete(key: _sessionStorageKey);
       } catch (_) {

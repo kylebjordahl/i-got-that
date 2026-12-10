@@ -1,0 +1,23 @@
+{
+  "name": "@igt/smoke",
+  "$schema": "../../node_modules/nx/schemas/project-schema.json",
+  "sourceRoot": "apps/smoke",
+  "projectType": "application",
+  "tags": ["language:typescript", "framework:playwright"],
+  "targets": {
+    "smoke": {
+      "executor": "nx:run-commands",
+      "cache": false,
+      "options": {
+        "command": "playwright test",
+        "cwd": "apps/smoke"
+      }
+    },
+    "typecheck": {
+      "executor": "nx:run-commands",
+      "options": {
+        "command": "tsc -p apps/smoke/tsconfig.json --noEmit"
+      }
+    }
+  }
+}

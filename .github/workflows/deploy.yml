@@ -36,11 +36,15 @@ on:
         required: true
       CLOUDFLARE_ACCOUNT_ID:
         required: true
-      # Zone backing the custom domain (same zone for staging + production —
-      # see docs/DEPLOYMENT.md §7/§9), needed by the zone-scoped rate-limiting
-      # ruleset in infra/terraform/main.tf. Required: that resource is
-      # unconditional, so every apply needs it.
+      # Zones backing the custom domains (each shared by staging + production
+      # — see docs/DEPLOYMENT.md §7/§9), needed by the zone-scoped
+      # rate-limiting rulesets and igt.fyi's Email Routing in
+      # infra/terraform/main.tf: the legacy kylebjordahl.com zone and
+      # igt.fyi. Required: they're Terraform variables with no default, so
+      # every apply needs them.
       CLOUDFLARE_ZONE_ID:
+        required: true
+      CLOUDFLARE_IGT_FYI_ZONE_ID:
         required: true
       AWS_ACCESS_KEY_ID:
         required: true
@@ -177,6 +181,13 @@ jobs:
     # reviewer or branch policy on one doesn't block the other, and so their
     # deployment histories don't interleave.
     environment: ${{ inputs.environment }}-backend
+    # Production only (#328): the version ids the ramp jobs below need, and
+    # whether the new version has been put into the deployment (the rollback
+    # job runs only if it has — see `rollback`).
+    outputs:
+      new_version: ${{ steps.upload.outputs.new_version }}
+      old_version: ${{ steps.current.outputs.old_version }}
+      deployed: ${{ steps.zero.outputs.deployed }}
     # Everything else is derived from `environment` (staging | production).
     env:
       WRANGLER_ENV: "${{ inputs.environment }}"
@@ -195,14 +206,15 @@ jobs:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/pnpm-install
 
-      # Build the Flutter web client and stage it under apps/api/public/app so
-      # the Worker serves it (same origin) at /app. API base is the relative
-      # /api on that origin. The built bundle is cached and keyed on the mobile
+      # Build the Flutter web client and stage it as apps/api/public so the
+      # Worker serves it at the app host's root (PUBLIC_ORIGIN). API base is the
+      # relative /api on that origin. The built bundle is cached and keyed on the mobile
       # sources *and the environment* (APP_ENV is baked into the bundle — it
       # drives the staging-only beta ribbon — so the two envs must never share a
       # cache entry): a backend/infra-only deploy restores it and skips the
       # Flutter SDK download + web build (the slowest part of the deploy). Only
-      # a change under apps/mobile busts the cache and triggers a rebuild. The
+      # a change under apps/mobile (or a Flutter bump, via the pinned version in
+      # .fvmrc) busts the cache and triggers a rebuild. The
       # marketing version and build number are *not* part of the cache key —
       # see "Stamp web client version" below, which re-embeds this run's
       # values on every deploy regardless of cache hit/miss.
@@ -210,42 +222,46 @@ jobs:
         id: web-client-cache
         uses: actions/cache@v6
         with:
-          path: apps/api/public/app
+          path: apps/api/public
           key: >-
-            web-client-${{ inputs.environment }}-${{ hashFiles('apps/mobile/lib/**',
-            'apps/mobile/web/**', 'apps/mobile/pubspec.yaml', 'apps/mobile/pubspec.lock') }}
+            web-client-root-${{ inputs.environment }}-${{ hashFiles('apps/mobile/lib/**',
+            'apps/mobile/web/**', 'apps/mobile/pubspec.yaml', 'apps/mobile/pubspec.lock',
+            '.fvmrc') }}
       - uses: subosito/flutter-action@v2
         if: steps.web-client-cache.outputs.cache-hit != 'true'
         with:
           channel: stable
+          # Pinned, with .fvmrc: bump all of them together (AGENTS.md).
+          flutter-version: 3.50.0
           cache: true
       - name: Build web client
         if: steps.web-client-cache.outputs.cache-hit != 'true'
         working-directory: apps/mobile
         run: |
           flutter create . --platforms=web --project-name caretaker_app
-          flutter pub get
-          flutter build web --base-href /app/ --dart-define=API_BASE_URL=/api \
+          # `create` rewrites the lock unpinned (#311): restore the committed one.
+          git checkout -- pubspec.lock .metadata
+          flutter pub get --enforce-lockfile
+          flutter build web --base-href / --dart-define=API_BASE_URL=/api \
             --dart-define=APP_ENV=${{ inputs.environment }} \
             --build-name=${{ needs.version.outputs.build_name }} \
             --build-number=${{ github.run_number }}
       - name: Stage web assets
         if: steps.web-client-cache.outputs.cache-hit != 'true'
         run: |
-          rm -rf apps/api/public/app
-          mkdir -p apps/api/public
-          cp -r apps/mobile/build/web apps/api/public/app
+          rm -rf apps/api/public
+          cp -r apps/mobile/build/web apps/api/public
       # Runs whether the bundle was rebuilt or restored from cache — the Worker
       # must never deploy without its web assets.
       - name: Verify web assets present
         run: |
-          if [ ! -f apps/api/public/app/index.html ]; then
-            echo "::error::Web assets missing: apps/api/public/app/index.html not found." \
+          if [ ! -f apps/api/public/index.html ]; then
+            echo "::error::Web assets missing: apps/api/public/index.html not found." \
                  "Neither the cache restore nor the Flutter build produced the web" \
                  "client — the Worker would deploy without it. Failing early."
             exit 1
           fi
-          echo "Serving $(find apps/api/public/app -type f | wc -l) web asset file(s)."
+          echo "Serving $(find apps/api/public -type f | wc -l) web asset file(s)."
 
       # Runs unconditionally, even on a cache hit: `flutter build web` bakes
       # the marketing version + build number into this one small JSON file
@@ -256,7 +272,7 @@ jobs:
       # compiled bundle itself is stale/reused.
       - name: Stamp web client version
         run: |
-          cat > apps/api/public/app/version.json <<JSON
+          cat > apps/api/public/version.json <<JSON
           {"app_name":"caretaker_app","package_name":"caretaker_app","version":"${{ needs.version.outputs.build_name }}","build_number":"${{ github.run_number }}"}
           JSON
 
@@ -267,6 +283,7 @@ jobs:
           TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           TF_VAR_cloudflare_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           TF_VAR_cloudflare_zone_id: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+          TF_VAR_cloudflare_igt_fyi_zone_id: ${{ secrets.CLOUDFLARE_IGT_FYI_ZONE_ID }}
           TF_VAR_environment: ${{ inputs.environment }}
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
@@ -332,7 +349,9 @@ jobs:
             exit 1
           fi
 
+      # Staging is a straight `wrangler deploy` (smoke runs after it).
       - name: Apply D1 migrations + deploy Worker
+        if: inputs.environment == 'staging'
         working-directory: apps/api
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -341,6 +360,92 @@ jobs:
           pnpm wrangler d1 migrations apply "$D1_DATABASE" --env "$WRANGLER_ENV" --remote
           pnpm wrangler deploy --env "$WRANGLER_ENV"
 
+      # ---- Production: staged ramp (#328; docs/DEPLOYMENT.md § Canary ramp) ----
+      # This job ends with the new version in the deployment at 0% traffic. The
+      # jobs after it (smoke, 10%, soak, gate, 50%, soak, gate, 100%, smoke)
+      # move traffic; `rollback` puts the old version back at 100%.
+      #
+      # Recorded BEFORE anything changes: the rollback target. It must be the
+      # single version serving 100% right now. A split deployment means an
+      # earlier ramp was interrupted; refuse rather than guess which side is good.
+      - name: Record the currently deployed version (rollback target)
+        if: inputs.environment == 'production'
+        id: current
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          pnpm wrangler deployments status --env production --json > "$RUNNER_TEMP/current.json" \
+            || { cat "$RUNNER_TEMP/current.json"; exit 1; }
+          cat "$RUNNER_TEMP/current.json"
+          serving=$(jq -r '[.versions[] | select(.percentage > 0)] | length' "$RUNNER_TEMP/current.json")
+          old=$(jq -r '[.versions[] | select(.percentage == 100)] | .[0].version_id // empty' "$RUNNER_TEMP/current.json")
+          if [ "$serving" != "1" ] || [ -z "$old" ]; then
+            echo "::error::Production is not serving a single version at 100% (an earlier ramp" \
+                 "was interrupted?). Fix it by hand first: cd apps/api && pnpm wrangler" \
+                 "versions deploy <good-version>@100% --env production -y (docs/DEPLOYMENT.md § Canary ramp)."
+            exit 1
+          fi
+          echo "Rollback target (currently at 100%): $old"
+          echo "old_version=$old" >> "$GITHUB_OUTPUT"
+
+      - name: Apply D1 migrations
+        if: inputs.environment == 'production'
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: pnpm wrangler d1 migrations apply "$D1_DATABASE" --env production --remote
+
+      # `versions upload` builds the Worker and its static assets (./public,
+      # the `assets` block in wrangler.jsonc) into a new Version without
+      # deploying it. The id comes from wrangler's output file.
+      - name: Upload new version (not deployed yet)
+        if: inputs.environment == 'production'
+        id: upload
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/wrangler-upload.ndjson
+          BUILD_NAME: ${{ needs.version.outputs.build_name }}
+          OLD: ${{ steps.current.outputs.old_version }}
+        run: |
+          set -euo pipefail
+          pnpm wrangler versions upload --env production \
+            --message "Release ${BUILD_NAME} (${GITHUB_SHA::7})"
+          new=$(jq -rs '[.[] | select(.type == "version-upload")] | last | .version_id // empty' "$WRANGLER_OUTPUT_FILE_PATH")
+          if ! printf '%s' "$new" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'; then
+            echo "::error::Could not read the new version id from wrangler's output file."
+            cat "$WRANGLER_OUTPUT_FILE_PATH" || true
+            exit 1
+          fi
+          if [ "$new" = "$OLD" ]; then
+            echo "::error::The uploaded version is the one already serving production."
+            exit 1
+          fi
+          echo "New version: $new"
+          echo "new_version=$new" >> "$GITHUB_OUTPUT"
+
+      # The new version enters the deployment at 0%: no user traffic, but the
+      # smoke job can reach it with the Cloudflare-Workers-Version-Overrides header.
+      - name: Deploy new version at 0%
+        if: inputs.environment == 'production'
+        id: zero
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          NEW: ${{ steps.upload.outputs.new_version }}
+          OLD: ${{ steps.current.outputs.old_version }}
+        run: |
+          set -euo pipefail
+          pnpm wrangler versions deploy "$NEW@0%" "$OLD@100%" --env production -y \
+            --message "Canary ${NEW} at 0% (${GITHUB_SHA::7})"
+          echo "deployed=true" >> "$GITHUB_OUTPUT"
+
       # No post-deploy probe of the public origin: the Cloudflare edge in front
       # of both hostnames answers a plain curl with 403 (bot protection / an
       # Access policy) before the Worker ever sees it, so the probe could only
@@ -348,6 +453,318 @@ jobs:
       # `config.secretsKek` for a human to check in a browser — see
       # docs/DEPLOYMENT.md § 6. The pre-deploy secret check above is the gate,
       # and it goes through the Cloudflare API rather than the public origin.
+
+  # Post-deploy smoke test (#327). A failure fails this run: deploy-production.yml
+  # won't promote a SHA whose staging run is red. It lives HERE (not in a
+  # separate reusable workflow) because the OIDC token's `job_workflow_ref` is
+  # the file that defines the job, and the Worker only trusts deploy.yml /
+  # prod-check.yml (docs/AUTH.md § Probe auth). The dedicated, reviewer-free
+  # `smoke-<env>` Environment is the token's `environment` claim.
+  smoke-staging:
+    name: Smoke → staging
+    if: inputs.environment == 'staging'
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: smoke-staging
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/pnpm-install
+      - uses: ./.github/actions/smoke
+        with:
+          environment: staging
+          artifact-name: smoke-report-staging
+
+  # ======================== Production canary ramp (#328) ========================
+  # deploy (new version at 0%) -> canary-smoke -> 10% -> soak -> gate -> 50% ->
+  # soak -> gate -> 100% -> final smoke -> prod-check. Any failure or cancellation
+  # after the new version entered the deployment runs `rollback`. Every probe job
+  # lives in this file (OIDC `job_workflow_ref`) in the reviewer-free
+  # `smoke-production` Environment; traffic jobs use no Environment so the
+  # `production-backend` approval is asked once, at `deploy`.
+
+  canary-smoke:
+    name: Smoke → production canary (0%)
+    if: inputs.environment == 'production'
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: smoke-production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/pnpm-install
+      # Pinned to the new version by header; it is in the deployment at 0%.
+      - uses: ./.github/actions/smoke
+        with:
+          environment: production
+          version-id: ${{ needs.deploy.outputs.new_version }}
+          artifact-name: smoke-report-production-canary
+
+  ramp-10:
+    name: Ramp → 10%
+    if: inputs.environment == 'production'
+    needs: [deploy, canary-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/pnpm-install
+      - name: Set traffic to 10% new / 90% previous
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          NEW: ${{ needs.deploy.outputs.new_version }}
+          OLD: ${{ needs.deploy.outputs.old_version }}
+        run: |
+          pnpm wrangler versions deploy "$NEW@10%" "$OLD@90%" --env production -y \
+            --message "Ramp ${NEW} to 10%"
+
+  wait-10:
+    name: Soak 60 min (10%)
+    if: inputs.environment == 'production'
+    needs: ramp-10
+    runs-on: ubuntu-latest
+    # Holds no runner while waiting: the 60-minute wait timer on the `canary-soak`
+    # Environment keeps this job queued, and only then does it take a runner for
+    # one `echo`. Its OIDC `environment` claim would be canary-soak, which the
+    # Worker does not trust, so it must never call the API: the gate that follows
+    # (a separate job in `smoke-production`) does.
+    environment: canary-soak
+    permissions: {}
+    steps:
+      - run: echo "Soak finished (10%)."
+
+  gate-10:
+    name: Canary gate (10%)
+    if: inputs.environment == 'production'
+    needs: [deploy, wait-10]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: smoke-production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      # Gate after the 10% soak. Calls are pinned to the canary version (see tools/canary-gate.mjs):
+      # only it trusts the smoke-production OIDC environment and has /ops/versions.
+      - name: Compare canary to baseline
+        env:
+          GATE_BASE_URL: https://app.igt.fyi
+          GATE_WORKER_NAME: igt-api-production
+          GATE_OIDC_AUDIENCE: igt-smoke-production
+          GATE_CANARY_VERSION: ${{ needs.deploy.outputs.new_version }}
+          GATE_BASELINE_VERSION: ${{ needs.deploy.outputs.old_version }}
+          GATE_MINUTES: "60"
+        run: node tools/canary-gate.mjs
+
+  ramp-50:
+    name: Ramp → 50%
+    if: inputs.environment == 'production'
+    needs: [deploy, gate-10]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/pnpm-install
+      - name: Set traffic to 50% new / 50% previous
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          NEW: ${{ needs.deploy.outputs.new_version }}
+          OLD: ${{ needs.deploy.outputs.old_version }}
+        run: |
+          pnpm wrangler versions deploy "$NEW@50%" "$OLD@50%" --env production -y \
+            --message "Ramp ${NEW} to 50%"
+
+  wait-50:
+    name: Soak 60 min (50%)
+    if: inputs.environment == 'production'
+    needs: ramp-50
+    runs-on: ubuntu-latest
+    # Holds no runner while waiting: the 60-minute wait timer on the `canary-soak`
+    # Environment keeps this job queued, and only then does it take a runner for
+    # one `echo`. Its OIDC `environment` claim would be canary-soak, which the
+    # Worker does not trust, so it must never call the API: the gate that follows
+    # (a separate job in `smoke-production`) does.
+    environment: canary-soak
+    permissions: {}
+    steps:
+      - run: echo "Soak finished (50%)."
+
+  gate-50:
+    name: Canary gate (50%)
+    if: inputs.environment == 'production'
+    needs: [deploy, wait-50]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: smoke-production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+      # Gate after the 50% soak. Calls are pinned to the canary version (see tools/canary-gate.mjs):
+      # only it trusts the smoke-production OIDC environment and has /ops/versions.
+      - name: Compare canary to baseline
+        env:
+          GATE_BASE_URL: https://app.igt.fyi
+          GATE_WORKER_NAME: igt-api-production
+          GATE_OIDC_AUDIENCE: igt-smoke-production
+          GATE_CANARY_VERSION: ${{ needs.deploy.outputs.new_version }}
+          GATE_BASELINE_VERSION: ${{ needs.deploy.outputs.old_version }}
+          GATE_MINUTES: "60"
+        run: node tools/canary-gate.mjs
+
+  ramp-100:
+    name: Ramp → 100%
+    if: inputs.environment == 'production'
+    needs: [deploy, gate-50]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/pnpm-install
+      - name: Set traffic to 100% new / 0% previous
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          NEW: ${{ needs.deploy.outputs.new_version }}
+          OLD: ${{ needs.deploy.outputs.old_version }}
+        run: |
+          pnpm wrangler versions deploy "$NEW@100%" "$OLD@0%" --env production -y \
+            --message "Ramp ${NEW} to 100%"
+          # `versions upload` / `versions deploy` do not apply routes, custom
+          # domains or cron triggers (only `wrangler deploy` does). They rarely
+          # change; apply them now that the new version is at 100%. A failure here
+          # warns and does not roll back (nothing user-visible depends on it).
+          pnpm wrangler triggers deploy --env production \
+            || echo "::warning::wrangler triggers deploy failed; routes/crons may be stale (run it by hand)."
+
+  smoke-final:
+    name: Smoke → production (100%)
+    if: inputs.environment == 'production'
+    needs: [deploy, ramp-100]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: smoke-production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/pnpm-install
+      # No version override: this is what users get.
+      - uses: ./.github/actions/smoke
+        with:
+          environment: production
+          artifact-name: smoke-report-production-final
+
+  # Opens/closes the `prod-check` issue from the same suite. `job_workflow_ref`
+  # of its jobs is prod-check.yml, which the Worker trusts. The grants here cap
+  # what the called jobs may request (deploy-production.yml must grant them too).
+  post-deploy-check:
+    name: Production check
+    if: inputs.environment == 'production'
+    needs: smoke-final
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    uses: ./.github/workflows/prod-check.yml
+
+  # Puts the previous version back at 100% when any ramp step failed or the run
+  # was cancelled (cancelling the run is the way to abort a ramp). `always()` so
+  # it still evaluates after a failed/cancelled upstream job, then it checks the
+  # results explicitly. Never runs when nothing was changed: it needs the
+  # deploy job to have put the new version in the deployment (`deployed`) and to
+  # have recorded the previous one. A failure of `post-deploy-check` does not
+  # roll back (it is monitoring; it opens an issue).
+  rollback:
+    name: Roll back → previous version
+    if: >-
+      ${{ always() && inputs.environment == 'production'
+      && needs.deploy.outputs.deployed == 'true'
+      && needs.deploy.outputs.old_version != ''
+      && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    needs:
+      - deploy
+      - canary-smoke
+      - ramp-10
+      - wait-10
+      - gate-10
+      - ramp-50
+      - wait-50
+      - gate-50
+      - ramp-100
+      - smoke-final
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: ./.github/actions/pnpm-install
+      - name: Deploy previous version at 100%
+        working-directory: apps/api
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          OLD: ${{ needs.deploy.outputs.old_version }}
+          NEW: ${{ needs.deploy.outputs.new_version }}
+        run: |
+          echo "::error::Rolling production back to ${OLD} (abandoning ${NEW})."
+          pnpm wrangler versions deploy "$OLD@100%" --env production -y \
+            --message "Rollback to ${OLD}: ramp of ${NEW} failed or was cancelled"
+          echo "### Rolled back" >> "$GITHUB_STEP_SUMMARY"
+          echo "Production is back on \`${OLD}\` at 100%. Migrations are not rolled back (expand/contract)." >> "$GITHUB_STEP_SUMMARY"
+
+  # The store uploads wait on this instead of `deploy`, so a release that the
+  # ramp rolls back never ships a store build. Staging: the backend deploy
+  # succeeded (unchanged behaviour; the ramp jobs are skipped). Production:
+  # the ramp reached 100% AND the final smoke passed. `always()` so it
+  # evaluates when the ramp jobs are skipped (staging); a failed, skipped or
+  # cancelled production ramp leaves it skipped, which skips the uploads.
+  backend-live:
+    name: Backend live
+    needs: [deploy, smoke-final]
+    if: >-
+      ${{ always() && needs.deploy.result == 'success'
+      && (inputs.environment == 'staging' || needs.smoke-final.result == 'success') }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Backend is live (${{ inputs.environment }}); store uploads may proceed."
 
   # Building/signing/uploading in `testflight` below is the expensive part of
   # deploying to TestFlight (and the reason that job needs macOS runners), so
@@ -452,7 +869,7 @@ jobs:
       # staging -> "staging" flavor / com.kylebjordahl.igt.staging
       # production -> "prod" flavor / com.kylebjordahl.igt
       FLAVOR: ${{ inputs.environment == 'production' && 'prod' || 'staging' }}
-      API_BASE_URL: ${{ inputs.environment == 'production' && 'https://igt.kylebjordahl.com/api' || 'https://staging.igt.kylebjordahl.com/api' }}
+      API_BASE_URL: ${{ inputs.environment == 'production' && 'https://app.igt.fyi/api' || 'https://app.staging.igt.fyi/api' }}
       # The Web OAuth client id (not secret — same value as GOOGLE_OAUTH_CLIENT_ID
       # in apps/api/wrangler.jsonc for this env), passed to google_sign_in as
       # serverClientId so native Sign in with Google also returns a
@@ -478,6 +895,8 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          # Pinned, with .fvmrc: bump all of them together (AGENTS.md).
+          flutter-version: 3.50.0
           cache: true
 
       # Regenerates the gitignored ephemeral iOS project files; the committed
@@ -486,7 +905,9 @@ jobs:
         working-directory: apps/mobile
         run: |
           flutter create . --platforms=ios --project-name caretaker_app
-          flutter pub get
+          # `create` rewrites the lock unpinned (#311): restore the committed one.
+          git checkout -- pubspec.lock .metadata
+          flutter pub get --enforce-lockfile
 
       - name: Import distribution signing certificate
         uses: apple-actions/import-codesign-certs@v7
@@ -555,7 +976,7 @@ jobs:
   # out to xcrun altool, which only exists on the Apple toolchain.
   testflight-upload:
     name: TestFlight → ${{ inputs.environment }}
-    needs: [testflight-build, deploy]
+    needs: [testflight-build, backend-live]
     runs-on: macos-latest
     # Separate per-stage Environment from `deploy`'s "-backend" one — see the
     # comment on that job. Also what check-mobile-changed's "last successful
@@ -607,7 +1028,7 @@ jobs:
       # flavor / com.kylebjordahl.igt. The applicationId suffix comes from the
       # flavor itself (android/app/build.gradle.kts), not from here.
       FLAVOR: ${{ inputs.environment == 'production' && 'prod' || 'staging' }}
-      API_BASE_URL: ${{ inputs.environment == 'production' && 'https://igt.kylebjordahl.com/api' || 'https://staging.igt.kylebjordahl.com/api' }}
+      API_BASE_URL: ${{ inputs.environment == 'production' && 'https://app.igt.fyi/api' || 'https://app.staging.igt.fyi/api' }}
       # The Web OAuth client id for this env — the value google_sign_in passes
       # as serverClientId, and (on Android) the `aud` the Worker checks the id
       # token against. Not secret; same string as GOOGLE_OAUTH_CLIENT_ID in
@@ -633,6 +1054,8 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          # Pinned, with .fvmrc: bump all of them together (AGENTS.md).
+          flutter-version: 3.50.0
           cache: true
 
       # Regenerates the gitignored ephemeral Android files; the committed
@@ -642,7 +1065,9 @@ jobs:
         working-directory: apps/mobile
         run: |
           flutter create . --platforms=android --project-name caretaker_app
-          flutter pub get
+          # `create` rewrites the lock unpinned (#311): restore the committed one.
+          git checkout -- pubspec.lock .metadata
+          flutter pub get --enforce-lockfile
 
       # Both the keystore and key.properties land under android/ — which is
       # what `rootProject.file(...)` in app/build.gradle.kts resolves against
@@ -752,7 +1177,7 @@ jobs:
   # play-build) so that gate doesn't hold up the build itself.
   play-upload:
     name: Play → ${{ inputs.environment }}
-    needs: [play-build, deploy, version]
+    needs: [play-build, backend-live, version]
     # Staging only: an Android failure must not fail the reusable workflow,
     # or deploy-staging.yml's `draft-release` (which `needs: staging`) is
     # skipped. The failed job still shows red in the run. Production stays

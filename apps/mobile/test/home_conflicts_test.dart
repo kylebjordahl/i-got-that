@@ -4,7 +4,7 @@ import 'package:caretaker_app/screens/home_screen.dart';
 import 'package:caretaker_app/state/auth.dart';
 import 'package:caretaker_app/state/family.dart';
 import 'package:caretaker_app/theme/app_theme.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -527,5 +527,389 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Travel time · 5 min'), findsOneWidget);
     expect(haptics.length, ticks);
+  });
+
+  // The handle straddles its half's appointment-facing edge; the part outside
+  // the half used to be dead to touch (a Stack only hit-tests its own bounds).
+  Future<void> openSheet(WidgetTester tester) async {
+    tester.view.physicalSize = const Size(600, 1600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(app());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Review & resolve'));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('the drop-off handle drags from above the second half', (
+    tester,
+  ) async {
+    await openSheet(tester);
+    // The handle is centred on the after-half's top edge, so the label's centre
+    // is that edge; 8px above it is outside the half but still on the pill.
+    final label = tester.getRect(find.text('Drop-off · 11:00'));
+    final grip = Offset(label.left + 2, label.center.dy - 8);
+    await tester.dragFrom(grip, const Offset(0, 22));
+    await tester.pumpAndSettle();
+    expect(find.text('Travel time · 5 min'), findsOneWidget);
+  });
+
+  testWidgets('the pick-up handle drags from below the first half', (
+    tester,
+  ) async {
+    await openSheet(tester);
+    final label = tester.getRect(find.text('Pick-up · 10:00'));
+    final grip = Offset(label.left + 2, label.center.dy + 8);
+    await tester.dragFrom(grip, const Offset(0, -22));
+    await tester.pumpAndSettle();
+    expect(find.text('Travel time · 5 min'), findsOneWidget);
+  });
+
+  testWidgets('a split day shows its current times', (tester) async {
+    tester.view.physicalSize = const Size(600, 1600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    DateTime at(int h, int m) => DateTime(day.year, day.month, day.day, h, m);
+    // The doctor split (10:00–11:15 with travel) already took the middle out
+    // of the school day; this is the dentist's conflict at 1–2 PM.
+    final dentist = Conflict(
+      id: 'c2',
+      familyMemberId: 'theo',
+      loser: conflict.loser,
+      winner: ConflictEventRef(
+        summary: 'Dentist',
+        allDay: false,
+        start: at(13, 0),
+        end: at(14, 0),
+      ),
+      loserRemaining: LoserRemaining(
+        start: at(11, 15),
+        end: at(15, 0),
+        keptBefore: true,
+        keptFrom: at(8, 30),
+      ),
+    );
+    await tester.pumpWidget(appWith(dentist));
+    await tester.pumpAndSettle();
+
+    // The card names the school day as it is now, not 8:30 AM – 3:00 PM.
+    expect(find.text('11:15 AM – 3:00 PM'), findsOneWidget);
+    expect(find.text('8:30 AM – 3:00 PM'), findsNothing);
+
+    await tester.tap(find.text('Review & resolve'));
+    await tester.pumpAndSettle();
+    Finder inSheet(String text) => find.descendant(
+      of: find.byType(BottomSheet),
+      matching: find.text(text),
+    );
+    // The first half starts where the doctor split left the day.
+    expect(inSheet('11:15 AM – 1:00 PM'), findsOneWidget);
+    expect(inSheet('8:30 AM – 1:00 PM'), findsNothing);
+    expect(inSheet('2:00 – 3:00 PM'), findsOneWidget);
+
+    // Skipping that half drops the kept morning too, so the sheet says so.
+    const morningNote =
+        'Skipping also drops School day from 8:30, including time another '
+        'split kept.';
+    expect(find.text(morningNote), findsNothing);
+    await tester.tap(find.byIcon(Icons.delete_outline_rounded).first);
+    await tester.pumpAndSettle();
+    expect(find.text(morningNote), findsOneWidget);
+  });
+
+  testWidgets('the skip note names where the kept time ends', (tester) async {
+    tester.view.physicalSize = const Size(600, 1600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    DateTime at(int h, int m) => DateTime(day.year, day.month, day.day, h, m);
+    // A 1–2 PM split already happened, and a "not needed" at the very end of
+    // the day dropped 2:45–3:00; what's kept after the doctor ends at 2:45.
+    final doctor = Conflict(
+      id: 'c4',
+      familyMemberId: 'theo',
+      loser: conflict.loser,
+      winner: conflict.winner,
+      loserRemaining: LoserRemaining(
+        start: at(8, 30),
+        end: at(13, 0),
+        keptAfter: true,
+        keptUntil: at(14, 45),
+      ),
+    );
+    await tester.pumpWidget(appWith(doctor));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Review & resolve'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byIcon(Icons.delete_outline_rounded).last);
+    await tester.pumpAndSettle();
+    // Not "until 3:00", the event's own end: that part is already gone.
+    const afternoonNote =
+        'Skipping also drops School day until 2:45, including time another '
+        'split kept.';
+    expect(find.text(afternoonNote), findsOneWidget);
+  });
+
+  testWidgets(
+    'an appointment inside time another split cut keeps its controls',
+    (tester) async {
+      tester.view.physicalSize = const Size(600, 1600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      DateTime at(int h, int m) => DateTime(day.year, day.month, day.day, h, m);
+      // A doctor split already cut 10:00–12:30; this 12:00–12:20 call sits
+      // wholly inside it, with the morning and afternoon kept either side.
+      final call = Conflict(
+        id: 'c5',
+        familyMemberId: 'theo',
+        loser: conflict.loser,
+        winner: ConflictEventRef(
+          summary: 'Call',
+          allDay: false,
+          start: at(12, 0),
+          end: at(12, 20),
+        ),
+        loserAlreadyCleared: true,
+        loserSides: LoserSides(
+          before: (start: at(8, 30), end: at(10, 0)),
+          after: (start: at(12, 30), end: at(15, 0)),
+        ),
+      );
+      final api = _RecordingApiClient();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            apiClientProvider.overrideWithValue(api),
+            familyProvider.overrideWith((ref) async => 'fam-1'),
+            membersProvider.overrideWith((ref) async => [me, theo]),
+            currentMemberProvider.overrideWith((ref) async => me),
+            unownedTasksProvider.overrideWith((ref) async => [task]),
+            allTasksProvider.overrideWith((ref) async => [task]),
+            pendingDecisionsProvider.overrideWith((ref) async => const []),
+            conflictsProvider.overrideWith((ref) async => [call]),
+            calendarEventsProvider.overrideWith((ref) async => const []),
+            threadingThresholdProvider.overrideWith((ref) async => 30),
+          ],
+          child: MaterialApp(
+            theme: buildAppTheme(),
+            themeMode: ThemeMode.dark,
+            home: const Scaffold(body: HomeScreen()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Review & resolve'));
+      await tester.pumpAndSettle();
+
+      Finder inSheet(String text) => find.descendant(
+        of: find.byType(BottomSheet),
+        matching: find.text(text),
+      );
+      // Not "nothing left to split": both kept halves are offered.
+      expect(find.textContaining('nothing left to split'), findsNothing);
+      expect(inSheet('8:30 – 10:00 AM'), findsOneWidget);
+      expect(inSheet('12:30 – 3:00 PM'), findsOneWidget);
+      // The drop-off stays where the kept afternoon starts until travel
+      // reaches past the already-cut 12:20–12:30.
+      expect(find.text('Drop-off · 12:30'), findsOneWidget);
+
+      // Skipping the afternoon is sent as "not needed after".
+      await tester.tap(find.byIcon(Icons.delete_outline_rounded).last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Confirm split'));
+      await tester.pumpAndSettle();
+      expect(api.lastResolve, {
+        'travelBeforeMin': 0,
+        'travelAfterMin': 0,
+        'beforeNeeded': true,
+        'afterNeeded': false,
+      });
+    },
+  );
+
+  testWidgets(
+    'travel inside time already cut moves nothing until it reaches past it',
+    (tester) async {
+      tester.view.physicalSize = const Size(600, 1600);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      DateTime at(int h, int m) => DateTime(day.year, day.month, day.day, h, m);
+      // Same 12:00–12:20 call inside a doctor split that cut 10:00–12:30.
+      final call = Conflict(
+        id: 'c6',
+        familyMemberId: 'theo',
+        loser: conflict.loser,
+        winner: ConflictEventRef(
+          summary: 'Call',
+          allDay: false,
+          start: at(12, 0),
+          end: at(12, 20),
+        ),
+        loserAlreadyCleared: true,
+        loserSides: LoserSides(
+          before: (start: at(8, 30), end: at(10, 0)),
+          after: (start: at(12, 30), end: at(15, 0)),
+        ),
+      );
+      final api = _RecordingApiClient();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            apiClientProvider.overrideWithValue(api),
+            familyProvider.overrideWith((ref) async => 'fam-1'),
+            membersProvider.overrideWith((ref) async => [me, theo]),
+            currentMemberProvider.overrideWith((ref) async => me),
+            unownedTasksProvider.overrideWith((ref) async => [task]),
+            allTasksProvider.overrideWith((ref) async => [task]),
+            pendingDecisionsProvider.overrideWith((ref) async => const []),
+            conflictsProvider.overrideWith((ref) async => [call]),
+            calendarEventsProvider.overrideWith((ref) async => const []),
+            threadingThresholdProvider.overrideWith((ref) async => 30),
+          ],
+          child: MaterialApp(
+            theme: buildAppTheme(),
+            themeMode: ThemeMode.dark,
+            home: const Scaffold(body: HomeScreen()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Review & resolve'));
+      await tester.pumpAndSettle();
+
+      // The 2 h already cut before the call is more than any travel buffer, so
+      // the morning half has no pick-up handle; both cuts are drawn as such.
+      expect(find.textContaining('Pick-up ·'), findsNothing);
+      expect(find.text('Already cut · 10:00 AM – 12:00 PM'), findsOneWidget);
+      expect(find.text('Already cut · 12:20 – 12:30 PM'), findsOneWidget);
+
+      // The drop-off handle straddles the half's top edge, and only its lower
+      // part is inside the half's hit area — grab the label from below.
+      Future<void> dragHandle(String label, double dy) async {
+        final grip =
+            tester.getBottomLeft(find.text(label)) + const Offset(2, -3);
+        await tester.dragFrom(grip, Offset(0, dy));
+        await tester.pumpAndSettle();
+      }
+
+      // 5 min of travel back fits inside the 10 already cut: nothing moves.
+      await dragHandle('Drop-off · 12:30', 22);
+      expect(find.text('Drop-off · 12:30'), findsOneWidget);
+      expect(find.text('Travel time · 5 min fits here'), findsOneWidget);
+      expect(find.textContaining('Travel time · 5 min'), findsOneWidget);
+
+      // 20 min reaches 10 past it: the drop-off moves to 12:40.
+      await dragHandle('Drop-off · 12:30', 45);
+      expect(find.text('Drop-off · 12:40'), findsOneWidget);
+      expect(find.text('Travel time · 20 min'), findsOneWidget);
+      expect(find.textContaining('fits here'), findsNothing);
+
+      await tester.tap(find.text('Confirm split'));
+      await tester.pumpAndSettle();
+      // Travel is still sent from the call's end, and none for the morning.
+      expect(api.lastResolve, {
+        'travelBeforeMin': 0,
+        'travelAfterMin': 20,
+        'beforeNeeded': true,
+        'afterNeeded': true,
+      });
+    },
+  );
+
+  testWidgets('a side that cannot drag still sends its suggested travel', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(600, 1600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    DateTime at(int h, int m) => DateTime(day.year, day.month, day.day, h, m);
+    // The 12:00–12:20 call again, now with a 20 min suggested trip.
+    final call = Conflict(
+      id: 'c7',
+      familyMemberId: 'theo',
+      loser: conflict.loser,
+      winner: ConflictEventRef(
+        summary: 'Call',
+        allDay: false,
+        start: at(12, 0),
+        end: at(12, 20),
+      ),
+      suggestedTravelMin: 20,
+      loserAlreadyCleared: true,
+      loserSides: LoserSides(
+        before: (start: at(8, 30), end: at(10, 0)),
+        after: (start: at(12, 30), end: at(15, 0)),
+      ),
+    );
+    final api = _RecordingApiClient();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          apiClientProvider.overrideWithValue(api),
+          familyProvider.overrideWith((ref) async => 'fam-1'),
+          membersProvider.overrideWith((ref) async => [me, theo]),
+          currentMemberProvider.overrideWith((ref) async => me),
+          unownedTasksProvider.overrideWith((ref) async => [task]),
+          allTasksProvider.overrideWith((ref) async => [task]),
+          pendingDecisionsProvider.overrideWith((ref) async => const []),
+          conflictsProvider.overrideWith((ref) async => [call]),
+          calendarEventsProvider.overrideWith((ref) async => const []),
+          threadingThresholdProvider.overrideWith((ref) async => 30),
+        ],
+        child: MaterialApp(
+          theme: buildAppTheme(),
+          themeMode: ThemeMode.dark,
+          home: const Scaffold(body: HomeScreen()),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Review & resolve'));
+    await tester.pumpAndSettle();
+
+    // The morning (2 h away) has no handle, and its 20 min fits in the cut;
+    // the afternoon's 20 min reaches 10 past its cut, to 12:40.
+    expect(find.textContaining('Pick-up ·'), findsNothing);
+    expect(find.text('Travel time · 20 min fits here'), findsOneWidget);
+    expect(find.text('Drop-off · 12:40'), findsOneWidget);
+
+    await tester.tap(find.text('Confirm split'));
+    await tester.pumpAndSettle();
+    expect(api.lastResolve, {
+      'travelBeforeMin': 20,
+      'travelAfterMin': 20,
+      'beforeNeeded': true,
+      'afterNeeded': true,
+    });
+  });
+
+  testWidgets('a day another split already cleared has nothing to split', (
+    tester,
+  ) async {
+    final cleared = Conflict(
+      id: 'c3',
+      familyMemberId: 'theo',
+      loser: conflict.loser,
+      winner: conflict.winner,
+      loserAlreadyCleared: true,
+    );
+    await tester.pumpWidget(appWith(cleared));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Review & resolve'));
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('nothing left to split'), findsOneWidget);
+    expect(find.byIcon(Icons.delete_outline_rounded), findsNothing);
   });
 }

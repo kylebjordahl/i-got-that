@@ -1,4 +1,4 @@
-import { getDb } from '@igt/db';
+import { eq, getDb, users } from '@igt/db';
 import {
   AppleSignInInput,
   GoogleSignInInput,
@@ -10,7 +10,8 @@ import { deleteCookie, getSignedCookie, setSignedCookie } from 'hono/cookie';
 import type { HonoEnv } from '../env.js';
 import { verifyAppleIdentityToken, verifyAppleNotificationToken } from '../lib/apple.js';
 import { randomToken, sha256hex } from '../lib/crypto.js';
-import { connectGoogleAccount } from '../lib/google-account.js';
+import { connectGoogleAccount, GoogleAccountMismatchError } from '../lib/google-account.js';
+import { bearerToken, githubOidcConfig, verifyGithubOidcToken } from '../lib/github-oidc.js';
 import { verifyGoogleIdentityToken } from '../lib/google-identity.js';
 import { buildKekKeySet } from '../lib/secrets.js';
 import {
@@ -18,9 +19,11 @@ import {
   decodeGoogleIdToken,
   exchangeGoogleCode,
   googleOAuthConfigured,
+  missingGoogleScopes,
   revokeGoogleToken,
 } from '../lib/google-oauth.js';
 import { emailEnabled } from '../lib/email.js';
+import { appLinkBase } from '../lib/hosts.js';
 import { getMailer } from '../lib/mailer.js';
 import { clearSessionCookie, sessionToken, setSessionCookie } from '../lib/session-cookie.js';
 import { authMiddleware } from '../middleware/auth.js';
@@ -44,6 +47,7 @@ import {
   unlinkIdentity,
   verifyMagicLink,
 } from '../services/auth.js';
+import { planAccountFamilies } from '../services/families.js';
 
 export const authRoutes = new Hono<HonoEnv>();
 
@@ -57,6 +61,10 @@ const APPLE_CALLBACK_PATH = '/api/auth/apple/callback';
 /** Short-lived cookie carrying the `state` + link-user we minted for a Google flow. */
 const GOOGLE_OAUTH_COOKIE = 'igt_google_oauth';
 const GOOGLE_OAUTH_TTL_S = 10 * 60; // 10 minutes to complete the round-trip
+
+/** A row id (`crypto.randomUUID()`), the only thing accepted as `?account=`. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /** Public path Google redirects the auth code back to (behind the `/api` prefix). */
 const GOOGLE_CALLBACK_PATH = '/api/auth/google/callback';
 
@@ -85,7 +93,7 @@ authRoutes.post('/magic-link/request', async (c) => {
     }
     throw err;
   }
-  await getMailer(c.env).sendMagicLink({
+  await getMailer(c.env, appLinkBase(c.env, c.req.url)).sendMagicLink({
     to: parsed.data.email,
     token: rawToken,
     purpose: parsed.data.purpose,
@@ -134,6 +142,14 @@ async function autoConnectGoogleCalendarNative(
   if (!opts.serverAuthCode || !keys || !googleOAuthConfigured(env)) return;
   try {
     const tokens = await exchangeGoogleCode(env, { code: opts.serverAuthCode });
+    // A sign-in that granted less calendar access than we need must not
+    // replace the token of an account it matches by email (see
+    // missingGoogleScopes); the sign-in itself still goes ahead.
+    const missingScopes = missingGoogleScopes(tokens);
+    if (missingScopes.length > 0) {
+      console.warn(`google calendar auto-connect (native) skipped: missing ${missingScopes.join(' ')}`);
+      return;
+    }
     if (tokens.refreshToken) {
       await connectGoogleAccount(db, keys, {
         userId: opts.userId,
@@ -160,7 +176,7 @@ function appleWebConfig(
   return {
     clientId: env.APPLE_WEB_CLIENT_ID,
     redirectUri: new URL(APPLE_CALLBACK_PATH, env.PUBLIC_ORIGIN).toString(),
-    appBase: new URL('/app/', env.PUBLIC_ORIGIN),
+    appBase: new URL('/', env.PUBLIC_ORIGIN),
     cookieSigningKey: env.COOKIE_SIGNING_KEY,
   };
 }
@@ -179,7 +195,7 @@ function googleWebConfig(
   if (!googleOAuthConfigured(env) || !env.PUBLIC_ORIGIN || !env.COOKIE_SIGNING_KEY) return null;
   return {
     redirectUri: new URL(GOOGLE_CALLBACK_PATH, env.PUBLIC_ORIGIN).toString(),
-    appBase: new URL('/app/', env.PUBLIC_ORIGIN),
+    appBase: new URL('/', env.PUBLIC_ORIGIN),
     cookieSigningKey: env.COOKIE_SIGNING_KEY,
   };
 }
@@ -230,6 +246,59 @@ authRoutes.post('/apple', async (c) => {
   setSessionCookie(c, token);
   return c.json({
     sessionToken: token,
+    user: { id: user.id, username: user.username, displayName: user.displayName },
+  });
+});
+
+/** Lifetime of a session minted for the CI smoke probe. */
+const SMOKE_SESSION_TTL_MS = 15 * 60 * 1000;
+
+/**
+ * CI smoke probe login. The caller presents a GitHub Actions OIDC JWT (bearer);
+ * if it satisfies the `GITHUB_OIDC_*` policy we mint an ordinary session
+ * (15-minute TTL) for the single account named by `SMOKE_USER_ID`, and for no
+ * one else (the body is ignored; there is no way to pick a user). `SMOKE_USER_ID`
+ * unset/empty => 404 (feature off). Every verification failure is the same bare
+ * 401; the reason goes to the log only. One structured log line per call.
+ */
+authRoutes.post('/smoke-session', async (c) => {
+  const smokeUserId = c.env.SMOKE_USER_ID?.trim();
+  if (!smokeUserId) return c.json({ error: 'not_found' }, 404);
+
+  const log = (outcome: 'issued' | 'denied', fields: Record<string, unknown>) =>
+    console.log(JSON.stringify({ event: 'smoke_session', outcome, ...fields }));
+  const deny = (reason: string) => {
+    log('denied', { reason });
+    return c.json({ error: 'unauthorized' }, 401);
+  };
+
+  const jwt = bearerToken(c.req.header('Authorization'));
+  if (!jwt) return deny('no_bearer');
+  const config = githubOidcConfig(c.env);
+  if (!config) return deny('oidc_disabled');
+
+  let claims;
+  try {
+    claims = await verifyGithubOidcToken(jwt, config);
+  } catch (err) {
+    return deny(err instanceof Error ? err.message : 'error');
+  }
+
+  const db = getDb(c.env.DB);
+  const user = (await db.select().from(users).where(eq(users.id, smokeUserId)).limit(1))[0];
+  if (!user) return deny('smoke_user_missing');
+
+  const token = await createSession(db, user.id, SMOKE_SESSION_TTL_MS);
+  log('issued', {
+    userId: user.id,
+    environment: claims.environment,
+    workflowRef: claims.jobWorkflowRef,
+    runId: claims.runId,
+    sha: claims.sha,
+  });
+  return c.json({
+    sessionToken: token,
+    expiresAt: new Date(Date.now() + SMOKE_SESSION_TTL_MS).toISOString(),
     user: { id: user.id, username: user.username, displayName: user.displayName },
   });
 });
@@ -307,8 +376,8 @@ authRoutes.get('/apple/start', async (c) => {
  * Web Sign in with Apple — step 2. Apple form-POSTs the identity token here. We
  * validate the `state` against the cookie, verify the token (audience + the
  * round-tripped `nonce`), issue a session, and hand it to the SPA via the URL
- * fragment (`/app/#session=…`) — fragments aren't sent to servers or logged.
- * Failures redirect to `/app/#auth_error=…` so the client can surface them.
+ * fragment (`/#session=…`) — fragments aren't sent to servers or logged.
+ * Failures redirect to `/#auth_error=…` so the client can surface them.
  */
 authRoutes.post('/apple/callback', async (c) => {
   const web = appleWebConfig(c.env);
@@ -317,7 +386,7 @@ authRoutes.post('/apple/callback', async (c) => {
     return c.json({ error: 'apple_web_not_configured' }, 501);
   }
   const back = (fragment: string) => {
-    // The SPA lives at `/app/` on PUBLIC_ORIGIN; hand it the result via fragment.
+    // The SPA is served at the root of PUBLIC_ORIGIN; hand it the result via fragment.
     const to = new URL(web.appBase);
     to.hash = fragment;
     return c.redirect(to.toString(), 302);
@@ -438,12 +507,17 @@ authRoutes.get('/google/start', async (c) => {
     const user = token ? await getUserBySessionToken(getDb(c.env.DB), token) : null;
     if (user && token) linkSessionToken = token;
   }
+  // `&account=<id>` (link mode only): renew that Google account's grant rather
+  // than whichever row the consent's email matches — see connectGoogleAccount.
+  // Ownership is checked at the callback, against the re-resolved user.
+  const reconnectAccountId =
+    linkSessionToken && UUID_RE.test(c.req.query('account') ?? '') ? c.req.query('account')! : '';
 
   const state = randomToken();
   await setSignedCookie(
     c,
     GOOGLE_OAUTH_COOKIE,
-    `${state}.${linkSessionToken}`,
+    `${state}.${linkSessionToken}.${reconnectAccountId}`,
     web.cookieSigningKey,
     {
       httpOnly: true,
@@ -467,10 +541,10 @@ authRoutes.get('/google/start', async (c) => {
  * echoed `state`). We validate `state` against the cookie, exchange the code for
  * tokens (incl. an id_token identifying the user and a refresh token), find or
  * create the user, auto-connect their Google Calendar, issue a session, and hand
- * it to the SPA via the URL fragment (`/app/#session=…`). In link mode we thread
+ * it to the SPA via the URL fragment (`/#session=…`). In link mode we thread
  * the identity onto the signed-in user (best-effort — a calendar still connects
  * even if that Google login already belongs to someone else) and return
- * `#connected=google`. Failures redirect to `/app/#auth_error=…`.
+ * `#connected=google`. Failures redirect to `/#auth_error=…`.
  */
 authRoutes.get('/google/callback', async (c) => {
   const web = googleWebConfig(c.env);
@@ -492,7 +566,7 @@ authRoutes.get('/google/callback', async (c) => {
 
   // CSRF guard: the echoed `state` must match the one bound to this browser.
   // A second segment (possibly empty) carries the live session token for link mode.
-  const [expectedState, linkSessionToken] = (cookie || '').split('.');
+  const [expectedState, linkSessionToken, reconnectAccountId] = (cookie || '').split('.');
   if (!cookie || !state || !expectedState || state !== expectedState) {
     return back('auth_error=state_mismatch');
   }
@@ -535,15 +609,27 @@ authRoutes.get('/google/callback', async (c) => {
 
   // Auto-connect the Google Calendar from the refresh token this consent yielded.
   const kekKeys = buildKekKeySet(c.env);
-  if (tokens.refreshToken && kekKeys) {
+  const missingScopes = missingGoogleScopes(tokens);
+  if (missingScopes.length > 0) {
+    // Same rule as the native path: don't store a grant that can't do the
+    // calendar reads. Asked-for in link mode, so the person hears why; a
+    // plain sign-in carries on without the calendar.
+    if (linkSessionToken) return back('auth_error=google_scopes_missing');
+    console.warn(`google calendar auto-connect skipped: missing ${missingScopes.join(' ')}`);
+  } else if (tokens.refreshToken && kekKeys) {
     try {
       await connectGoogleAccount(db, kekKeys, {
         userId,
         refreshToken: tokens.refreshToken,
         email: identity.email,
+        accountId: (linkSessionToken && reconnectAccountId) || undefined,
       });
     } catch (err) {
-      // A calendar-connect failure shouldn't block login — log and carry on.
+      // A reconnect the person asked for and we refused is theirs to see; any
+      // other calendar-connect failure shouldn't block login — log and carry on.
+      if (err instanceof GoogleAccountMismatchError && linkSessionToken) {
+        return back('auth_error=google_account_mismatch');
+      }
       console.error('google calendar auto-connect failed', err);
     }
   }
@@ -663,15 +749,21 @@ authRoutes.delete('/me', authMiddleware, async (c) => {
 });
 
 /**
- * Whether the signed-in user is currently free to delete their account. Lets
+ * Whether the signed-in user is currently free to delete their account, and
+ * what deleting it would do to each of their families (`deletesFamilies` go
+ * away entirely; `keepsFamilies` keep the member row, unlinked). Lets
  * the client warn before the delete-confirm sheet's slide control is even
  * shown, instead of letting the user slide and then surfacing the same
  * `last_admin` block as a failed-action toast.
  */
 authRoutes.get('/me/deletable', authMiddleware, async (c) => {
   const user = c.get('user');
-  const blocked = await accountDeletionBlocked(getDb(c.env.DB), user.id);
-  return c.json({ deletable: !blocked });
+  const db = getDb(c.env.DB);
+  const [blocked, plan] = await Promise.all([
+    accountDeletionBlocked(db, user.id),
+    planAccountFamilies(db, user.id),
+  ]);
+  return c.json({ deletable: !blocked, deletesFamilies: plan.deleted, keepsFamilies: plan.kept });
 });
 
 // --- Identity linking (thread multiple login methods into one user) -------

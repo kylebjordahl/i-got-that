@@ -2,7 +2,8 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import '../models.dart';
@@ -12,6 +13,7 @@ import '../state/badge.dart';
 import '../state/family.dart';
 import '../state/nav.dart';
 import '../state/notifications.dart';
+import '../state/push_taps.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_text.dart';
 import '../theme/person_colors.dart';
@@ -20,6 +22,7 @@ import '../widgets/app_bottom_nav.dart';
 import '../widgets/primitives.dart';
 import '../widgets/settings.dart';
 import '../widgets/slide_to_confirm.dart';
+import '../util/google_reconnect.dart';
 import 'connect_account_wizard.dart';
 import 'dialogs.dart';
 import 'notification_schedule_screen.dart';
@@ -34,6 +37,7 @@ class MeScreen extends ConsumerWidget {
     final me = ref.watch(currentMemberProvider).valueOrNull;
     final user = ref.watch(authControllerProvider).user;
     final email = user?['email'] as String? ?? 'you@example.com';
+    final userId = user?['id'] as String?;
     final familyCount = ref.watch(familyInfoProvider).valueOrNull?.count ?? 1;
     final families =
         ref.watch(familiesListProvider).valueOrNull ??
@@ -99,13 +103,20 @@ class MeScreen extends ConsumerWidget {
                 )
               else
                 for (final a in accounts) ...[
-                  SettingRow(
-                    icon: _accountIcon(a.kind),
-                    iconColor: _accountColor(a.kind),
-                    title: a.kindLabel,
-                    subtitle: a.username ?? a.name,
-                    trailing: const _ConnectedPill(),
-                    onTap: () => _disconnect(context, ref, a),
+                  _AccountFocusTarget(
+                    accountId: a.id,
+                    child: SettingRow(
+                      icon: _accountIcon(a.kind),
+                      iconColor: _accountColor(a.kind),
+                      title: a.kindLabel,
+                      subtitle: a.username ?? a.name,
+                      trailing: _ConnectedPill(
+                        needsReconnect: a.needsReconnect,
+                      ),
+                      onTap: () => a.kind == 'google'
+                          ? _googleAccountActions(context, ref, a)
+                          : _disconnect(context, ref, a),
+                    ),
                   ),
                   const Divider(height: 20),
                 ],
@@ -254,6 +265,10 @@ class MeScreen extends ConsumerWidget {
           const SizedBox(height: 12),
           _ThreadingCard(),
         ],
+        if (userId != null) ...[
+          const SizedBox(height: 24),
+          _UserIdRow(userId: userId),
+        ],
         const SizedBox(height: 28),
         _SignOutButton(onTap: () => _signOut(context, ref)),
         const SizedBox(height: 14),
@@ -343,6 +358,45 @@ class MeScreen extends ConsumerWidget {
         ),
       ),
     );
+  }
+
+  /// A Google account's grant can lapse (Google expires refresh tokens, or the
+  /// person revokes access), after which every feed on it fails with
+  /// `invalid_grant`. Reconnecting renews *this* row — its feeds and targets
+  /// keep pointing at it — rather than adding a second account beside it.
+  Future<void> _googleAccountActions(
+    BuildContext context,
+    WidgetRef ref,
+    ExternalAccount a,
+  ) async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      useSafeArea: true,
+      useRootNavigator: true,
+      showDragHandle: true,
+      builder: (sheetContext) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ListTile(
+            leading: const Icon(Icons.refresh_rounded),
+            title: const Text('Reconnect'),
+            subtitle: const Text(
+              'Sign in to Google again if calendars from this account stopped updating.',
+            ),
+            onTap: () => Navigator.of(sheetContext).pop('reconnect'),
+          ),
+          ListTile(
+            leading: const Icon(Icons.link_off_rounded),
+            title: const Text('Disconnect'),
+            onTap: () => Navigator.of(sheetContext).pop('disconnect'),
+          ),
+          const SizedBox(height: 12),
+        ],
+      ),
+    );
+    if (!context.mounted || choice == null) return;
+    if (choice == 'disconnect') return _disconnect(context, ref, a);
+    return reconnectGoogleAccount(context, ref, a);
   }
 
   /// Audits what's linked to the account up front (like
@@ -567,7 +621,10 @@ class MeScreen extends ConsumerWidget {
     // Checked up front (rather than letting the slide fail) so a block reads
     // as the sheet's own message, not a toast that lands behind the sheet and
     // the floating nav.
-    final blocked = !(await ref.read(accountDeletableProvider.future));
+    // Refreshed each time: joining, leaving, or deleting a family since the
+    // last open changes both the block and which families this would delete.
+    final plan = await ref.refresh(accountDeletionPlanProvider.future);
+    final blocked = !plan.deletable;
     if (!context.mounted) return;
     return showSlideToConfirmSheet(
       context,
@@ -575,10 +632,10 @@ class MeScreen extends ConsumerWidget {
       description: blocked
           ? 'Before you can delete your account, you must either leave or '
                 'delete all the families you are involved in.'
-          : "This permanently deletes your login and connected "
-                "calendar accounts. Families you belong to keep their data — "
-                "you're just removed as a member with login access. This can't be "
-                'undone.',
+          : 'This permanently deletes your login and connected calendar '
+                'accounts. Feeds and calendar targets that use those accounts '
+                "are removed from every family. This can't be undone.",
+      details: blocked ? null : _DeletionOutcomes(plan: plan),
       slideLabel: 'Slide to delete account',
       blocked: blocked,
       onConfirmed: () =>
@@ -607,6 +664,89 @@ class MeScreen extends ConsumerWidget {
   };
 }
 
+/// The delete-account sheet's per-family consequences: which families are
+/// deleted outright (nobody else can log in to them) and which stay, with the
+/// user's role kept but no longer tied to a login.
+class _DeletionOutcomes extends StatelessWidget {
+  const _DeletionOutcomes({required this.plan});
+
+  final AccountDeletionPlan plan;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (plan.deletesFamilies.isNotEmpty)
+          _section(
+            icon: Icons.delete_forever_rounded,
+            color: AppColors.coral,
+            heading: plan.deletesFamilies.length == 1
+                ? 'This family will be deleted'
+                : 'These families will be deleted',
+            note:
+                'No one else can log in to them, so their feeds, events and '
+                'tasks go too.',
+            lines: [for (final f in plan.deletesFamilies) f.name],
+          ),
+        if (plan.deletesFamilies.isNotEmpty && plan.keepsFamilies.isNotEmpty)
+          const SizedBox(height: 14),
+        if (plan.keepsFamilies.isNotEmpty)
+          _section(
+            icon: Icons.person_off_rounded,
+            color: AppColors.textSecondary,
+            heading: plan.keepsFamilies.length == 1
+                ? 'This family stays'
+                : 'These families stay',
+            note:
+                'Your role stays on the roster, but no longer has a login '
+                'attached.',
+            lines: [
+              for (final f in plan.keepsFamilies)
+                f.relationName == null
+                    ? f.name
+                    : '${f.name} — you stay listed as ${f.relationName}',
+            ],
+          ),
+      ],
+    );
+  }
+
+  Widget _section({
+    required IconData icon,
+    required Color color,
+    required String heading,
+    required String note,
+    required List<String> lines,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(icon, size: 18, color: color),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                heading,
+                style: font(kBodyFont, 14, 700, color: color),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(note, style: AppText.subtitle),
+        const SizedBox(height: 4),
+        for (final line in lines)
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Text('• $line', style: font(kBodyFont, 14, 600)),
+          ),
+      ],
+    );
+  }
+}
+
 /// Push notifications: the device-level master switch, then the user's digest
 /// schedules. Hidden entirely on web, where there's no APNs to register with.
 class _NotificationsCard extends ConsumerWidget {
@@ -621,6 +761,8 @@ class _NotificationsCard extends ConsumerWidget {
         ref.watch(notificationSchedulesProvider).valueOrNull ??
         const <NotificationSchedule>[];
     final on = push?.isOn ?? false;
+    final reauthAlerts =
+        ref.watch(reauthAlertsEnabledProvider).valueOrNull ?? true;
 
     return AppCard(
       child: Column(
@@ -664,6 +806,19 @@ class _NotificationsCard extends ConsumerWidget {
             ),
           ],
           if (on) ...[
+            const Divider(height: 20),
+            SwitchRow(
+              icon: Icons.sync_problem_rounded,
+              iconColor: AppColors.coral,
+              title: 'Calendar connection alerts',
+              subtitle:
+                  'When a connected account needs reconnecting. Never overnight.',
+              value: reauthAlerts,
+              onChanged: (v) async {
+                await ref.read(apiClientProvider).setReauthAlertsEnabled(v);
+                ref.invalidate(reauthAlertsEnabledProvider);
+              },
+            ),
             for (final schedule in schedules) ...[
               const Divider(height: 20),
               SettingRow(
@@ -760,15 +915,77 @@ class _ThreadingCardState extends ConsumerState<_ThreadingCard> {
   }
 }
 
-class _ConnectedPill extends StatelessWidget {
-  const _ConnectedPill();
+/// An account row a tapped reauth push can point at: when it's the
+/// [focusedAccountIdProvider] account, it scrolls itself into view and glows
+/// briefly so it's obvious which one the alert meant, then clears the request.
+class _AccountFocusTarget extends ConsumerStatefulWidget {
+  const _AccountFocusTarget({required this.accountId, required this.child});
+
+  final String accountId;
+  final Widget child;
+
+  @override
+  ConsumerState<_AccountFocusTarget> createState() =>
+      _AccountFocusTargetState();
+}
+
+class _AccountFocusTargetState extends ConsumerState<_AccountFocusTarget> {
+  bool _highlight = false;
+
+  void _focus() {
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      // A rebuild before this frame lands queues a second callback; only the
+      // first one still finds the request pending.
+      if (!mounted || ref.read(focusedAccountIdProvider) != widget.accountId) {
+        return;
+      }
+      ref.read(focusedAccountIdProvider.notifier).state = null;
+      setState(() => _highlight = true);
+      await Scrollable.ensureVisible(
+        context,
+        alignment: 0.3,
+        duration: const Duration(milliseconds: 350),
+        curve: Curves.easeOut,
+      );
+      await Future<void>.delayed(const Duration(seconds: 2));
+      if (mounted) setState(() => _highlight = false);
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
+    // A push can land before the accounts have loaded, so the row also
+    // checks on first build, not only when the request changes.
+    ref.listen<String?>(focusedAccountIdProvider, (_, id) {
+      if (id == widget.accountId) _focus();
+    });
+    if (ref.read(focusedAccountIdProvider) == widget.accountId) _focus();
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 300),
+      decoration: BoxDecoration(
+        color: _highlight
+            ? AppColors.tint(AppColors.coral, 0.12)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: widget.child,
+    );
+  }
+}
+
+class _ConnectedPill extends StatelessWidget {
+  const _ConnectedPill({this.needsReconnect = false});
+
+  /// Syncs through this account are failing until it's reconnected.
+  final bool needsReconnect;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = needsReconnect ? AppColors.coral : AppColors.green;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
       decoration: BoxDecoration(
-        color: AppColors.tint(AppColors.green, 0.16),
+        color: AppColors.tint(color, 0.16),
         borderRadius: BorderRadius.circular(999),
       ),
       child: Row(
@@ -777,15 +994,12 @@ class _ConnectedPill extends StatelessWidget {
           Container(
             width: 6,
             height: 6,
-            decoration: const BoxDecoration(
-              color: AppColors.green,
-              shape: BoxShape.circle,
-            ),
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
           ),
           const SizedBox(width: 6),
           Text(
-            'Connected',
-            style: font(kBodyFont, 11, 700, color: AppColors.green),
+            needsReconnect ? 'Needs reconnect' : 'Connected',
+            style: font(kBodyFont, 11, 700, color: color),
           ),
         ],
       ),
@@ -828,6 +1042,55 @@ class _SignOutButton extends StatelessWidget {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// The account's id (`users.id`), selectable and copyable. Low-key on purpose:
+/// operators need it for `OPS_OPERATOR_USER_IDS`, and a Sign in with Apple
+/// (hidden email) user has no other way to find it.
+class _UserIdRow extends StatelessWidget {
+  const _UserIdRow({required this.userId});
+
+  final String userId;
+
+  @override
+  Widget build(BuildContext context) {
+    return AppCard(
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('User ID', style: AppText.subtitle),
+                const SizedBox(height: 2),
+                SelectableText(
+                  userId,
+                  style: font(
+                    kBodyFont,
+                    12,
+                    600,
+                    color: AppColors.textMuted,
+                  ).copyWith(fontFamily: 'monospace'),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            tooltip: 'Copy user ID',
+            icon: const Icon(Icons.copy_rounded, size: 20),
+            color: AppColors.textMuted,
+            onPressed: () async {
+              final messenger = ScaffoldMessenger.of(context);
+              await Clipboard.setData(ClipboardData(text: userId));
+              messenger.showSnackBar(
+                const SnackBar(content: Text('User ID copied')),
+              );
+            },
+          ),
+        ],
       ),
     );
   }

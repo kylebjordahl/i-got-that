@@ -8,12 +8,22 @@ export interface Bindings {
     ENVIRONMENT: string;
     /**
      * Public-facing origin this deployment is served on (scheme + host, no path),
-     * e.g. `https://staging.igt.kylebjordahl.com`. The single-origin layout serves
-     * the API under `/api` and the web client under `/app` here. Used to build
-     * absolute URLs the outside world sees — notably the Apple web Return URL.
-     * Unset (local dev / tests) ⇒ features that need an absolute public URL are off.
+     * e.g. `https://app.igt.fyi`. This is the app host: it serves the API under
+     * `/api` and the web client at the root. Used to build absolute URLs the
+     * outside world sees — notably the OAuth return URLs and emailed links.
+     * Unset (local dev / tests) ⇒ features that need an absolute public URL are
+     * off, and every host is treated as the app host (see index.ts#hostRole).
      */
     PUBLIC_ORIGIN?: string;
+    /**
+     * Origin of the public marketing site (scheme + host), e.g.
+     * `https://www.igt.fyi`: the homepage and the `/legal/*` pages. The same
+     * Worker serves it, routing on the request's host. Any other host routed to
+     * the Worker (the legacy `igt.kylebjordahl.com`, the `igt.fyi` apex) keeps
+     * serving `/api` for old app builds and redirects everything else here or to
+     * PUBLIC_ORIGIN. Unset ⇒ the app host serves the legal pages itself.
+     */
+    SITE_ORIGIN?: string;
     /**
      * The original, unversioned key-encryption key — base64 of 32 random bytes.
      * Superseded by `KEK_V<n>` below, and read now only as the **version-1
@@ -92,7 +102,7 @@ export interface Bindings {
      */
     DELIVERY_QUEUE?: Queue<DeliveryJob>;
     /**
-     * Static-assets binding serving the Flutter web client under /app. Present
+     * Static-assets binding serving the Flutter web client at the app host's root. Present
      * only in deployed envs that host the web client on the same origin.
      */
     ASSETS?: Fetcher;
@@ -169,12 +179,11 @@ export interface Bindings {
      */
     APPLE_APP_ID_PREFIX?: string;
     /**
-     * Shared password for the cross-tenant `/ops` dashboard (HTTP Basic,
-     * username ignored — see `middleware/ops-auth.ts`). Unset ⇒ the
-     * dashboard 401s unconditionally (fails closed). Set via `wrangler
-     * secret put OPS_DASHBOARD_PASSWORD [--env <env>]` in deployed envs.
+     * Comma-separated `users.id`s allowed into the cross-tenant `/ops`
+     * dashboard with a normal app session (see `middleware/ops-auth.ts`).
+     * Non-secret. Empty/unset ⇒ no human access (CI's OIDC bearer still works).
      */
-    OPS_DASHBOARD_PASSWORD?: string;
+    OPS_OPERATOR_USER_IDS?: string;
     /**
      * Workers Analytics Engine dataset that `middleware/telemetry.ts` writes one
      * point per API request to. Bound in staging + production only; unbound
@@ -187,6 +196,12 @@ export interface Bindings {
      * `analytics_engine_datasets` entry in `wrangler.jsonc`.
      */
     OPS_ANALYTICS_DATASET?: string;
+    /**
+     * Version metadata binding (`version_metadata` in `wrangler.jsonc`): the id
+     * of the Worker version serving this request. Bound in staging + production
+     * only; unbound locally and in tests, where the version reads as `unknown`.
+     */
+    CF_VERSION_METADATA?: WorkerVersionMetadata;
     /** Cloudflare account id — the SQL API path needs it. Set per env (`wrangler secret put`). */
     CF_ACCOUNT_ID?: string;
     /**
@@ -195,6 +210,28 @@ export interface Bindings {
      * unset ⇒ `GET /ops/requests` reports `configured: false`.
      */
     CF_ANALYTICS_API_TOKEN?: string;
+    /**
+     * GitHub Actions OIDC trust policy for CI probes (`lib/github-oidc.ts`,
+     * docs/AUTH.md § Probe auth). Non-secret. The four GITHUB_OIDC_* vars must
+     * ALL be set or OIDC auth is disabled (fails closed).
+     * `GITHUB_OIDC_AUDIENCE`: the `aud` the workflow requests (`igt-smoke-<env>`).
+     */
+    GITHUB_OIDC_AUDIENCE?: string;
+    /** Numeric `repository_id` of the one repo allowed to mint tokens (compared as a string). */
+    GITHUB_OIDC_REPOSITORY_ID?: string;
+    /**
+     * Comma-separated allowed `job_workflow_ref` values:
+     * `owner/repo/.github/workflows/<file>@<ref>`, where `<ref>` may end in a
+     * single `*` (e.g. `refs/tags/v*`).
+     */
+    GITHUB_OIDC_WORKFLOW_REFS?: string;
+    /** Required value of the `environment` claim (the GitHub Environment the job ran in). */
+    GITHUB_OIDC_ENVIRONMENT?: string;
+    /**
+     * `users.id` of the synthetic smoke account `POST /api/auth/smoke-session`
+     * may mint a 15-minute session for. Empty/unset => that route 404s.
+     */
+    SMOKE_USER_ID?: string;
 }
 
 /** Per-request context set by middleware. */

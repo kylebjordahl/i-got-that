@@ -8,15 +8,24 @@ Actions:
 | Every push to `main` (after CI passes; docs-only skipped) | `.github/workflows/deploy-staging.yml` | **staging** Worker, + TestFlight (staging flavor) if `mobile` is Nx-affected |
 | A GitHub **Release** is *published* | `.github/workflows/deploy-production.yml` | **production** |
 | Push / PR | `.github/workflows/ci.yml` | tests only (no deploy) |
+| Every 4 hours (`23 */4 * * *`), on demand | `.github/workflows/prod-check.yml` | Playwright smoke suite against **production**; opens/closes a `prod-check` issue |
 
 Both deploy workflows call the reusable `deploy.yml`, which builds the Flutter
 web client, applies Terraform (durable infra), applies the D1 migrations, then
-`wrangler deploy`s the Worker for that environment. The **test gate lives
+deploys the Worker for that environment: **staging** with a straight
+`wrangler deploy`, **production** as a staged canary ramp (`wrangler versions
+upload` + `versions deploy`, see "Production canary ramp" below). The **test gate lives
 upstream**, not in `deploy.yml`: staging only runs after the `CI` workflow
 succeeds for the commit (`deploy-staging.yml` keys off `workflow_run` and deploys
 that exact SHA), and production re-verifies that both `CI` **and** the staging
 deploy went green for the release commit before deploying
 (`deploy-production.yml`'s `verify` job).
+
+After the Worker deploys, **staging** runs the Playwright smoke suite
+(`apps/smoke`, the `smoke-staging` job in `deploy.yml`) against
+`app.staging.igt.fyi`; a red smoke fails the staging run. Production's `verify`
+requires that staging run (smoke included) to have succeeded; there is no
+minimum age, since the production canary ramp supplies the soak. See "Smoke tests and the production check" below (§14).
 
 Wrangler owns the Worker **code + bindings** (`apps/api/wrangler.jsonc`);
 Terraform owns the **durable infra** (the D1 database today; Queues / Email
@@ -36,10 +45,19 @@ Routing / KV later). Keep binding names in sync between the two.
    - **Account · D1 · Edit** (create DBs + apply migrations)
    - **Account · Queues · Edit** (delivery queue + dead-letter queue)
    - **Account · Workers R2 Storage · Edit** (Terraform state bucket; see §4)
-   - **Account · Email Routing · Edit** *(only once you wire inbound RSVP email)*
    - **Zone · DNS · Edit** + **Zone · Workers Routes · Edit** *(only if you put
      the API on a custom domain — see §6)*
    - **Zone · Zone WAF · Edit** (edge rate limiting rules — see §9)
+   - **Zone · Zone Settings · Edit** + **Zone · Email Routing Rules · Edit** on
+     `igt.fyi` (inbound calendar replies — see §12)
+   - **Zone · Zone Settings · Edit** (already listed above; also covers
+     `always_use_https`, `min_tls_version` and HSTS on `igt.fyi` — see §13),
+     **Zone · DNS · Edit** (DNSSEC) and **Zone · Bot Management · Edit** on
+     `igt.fyi` (AI crawler controls — see §13). **New with the zone hardening:
+     the staging `terraform apply` fails until these are granted.**
+   - **Zone · Transform Rules · Edit** on `igt.fyi` (the version-affinity
+     request-header rule for the production canary ramp, see "Production
+     canary ramp"). **The staging `terraform apply` fails until it is granted.**
    Scope it to your account (and the specific zone, if using a custom domain).
 
 ### 2. GitHub repository secrets
@@ -66,6 +84,16 @@ why each store upload is a separate job from its build.
   in the Actions run.
 - (Optional) restrict each environment's deployment branches to `main` (and
   `v*` tags for the production environments, since releases are tag-triggered).
+- Also create **`smoke-staging`** and **`smoke-production`**, the dedicated
+  Environments for smoke/probe jobs (§14). **No required reviewers and no wait
+  timer** (the scheduled production check must never stall on an approval).
+  Deployment branches: `smoke-staging` -> `main` only; `smoke-production` ->
+  `main` and tags `v*`. They carry no secrets. Their names are the OIDC
+  `environment` claim the Worker checks (`GITHUB_OIDC_ENVIRONMENT`).
+- Create **`canary-soak`** for the production ramp's waits (see "Production
+  canary ramp"): a **60-minute wait timer**, no required reviewers, and
+  deployment branches limited to `main` and tags `v*`. It is only ever the
+  environment of a do-nothing job, so no probe or secret ever runs in it.
 
 ### 4. Terraform state backend (R2)
 
@@ -155,7 +183,7 @@ echo "<another>"    | pnpm wrangler secret put KEK_V1 --env production
 ```
 
 Then confirm it took by opening
-<https://staging.igt.kylebjordahl.com/api/health> in a browser — expect
+<https://app.staging.igt.fyi/api/health> in a browser — expect
 `"secretsKek":"ok"`.
 
 A `wrangler secret` takes precedence over the same-named `vars` entry at
@@ -223,20 +251,65 @@ for an unconfigured provider) instead of signing with anything predictable.
 > inherit those, so staging/production are closed by default — keep it that way.
 > See `docs/AUTH.md`.
 
-**OPS_DASHBOARD_PASSWORD**. The cross-tenant `/ops` dashboard (platform-wide
-counts and trends — see `routes/ops.ts`) is gated by a single shared HTTP Basic
-password, not a family session — there's no platform-admin role, so it can't
-reuse `requireAdmin`. `wrangler.jsonc` ships a **dev-only** value in `vars`;
-staging/production must set a real secret:
+**OPS_OPERATOR_USER_IDS**. The cross-tenant `/ops` dashboard (platform-wide
+counts and trends — see `routes/ops.ts`) is opened with a normal app sign-in
+(the `igt_session` cookie, same origin) by users whose `users.id` is listed in
+this **non-secret** var — there's no platform-admin role, so it can't reuse
+`requireAdmin`. It is a comma-separated list per env in `wrangler.jsonc`
+(`vars` under `env.staging` / `env.production`), empty by default: **empty ⇒ no
+human access** (CI's GitHub OIDC bearer still works, see `docs/AUTH.md`). A
+signed-in user who isn't listed gets 403; nobody signed in gets 401 (a browser
+opening `/ops/` gets a short page linking to the app).
 
-```bash
-cd apps/api
-echo "<a strong password>" | pnpm wrangler secret put OPS_DASHBOARD_PASSWORD --env staging
-echo "<a different one>"   | pnpm wrangler secret put OPS_DASHBOARD_PASSWORD --env production
-```
+Owner steps, once per env (the old `OPS_DASHBOARD_PASSWORD` secret is gone):
 
-Unset ⇒ `/ops/*` 401s unconditionally (fails closed) rather than falling back
-to the checked-in dev value.
+1. Sign in to the app in that env with the account you want as operator. Its
+   id is shown at the bottom of the **Me** tab (**User ID**, with a copy
+   button) — that's the easy path, and the only one for Sign in with Apple
+   accounts that hide their email. Alternatively look it up yourself (you run
+   this; it reads production data):
+
+   ```bash
+   cd apps/api
+   pnpm wrangler d1 execute igt-staging    --env staging    --remote --command "select id, username, display_name from users"
+   pnpm wrangler d1 execute igt-prod       --env production --remote --command "select id, username, display_name from users"
+   ```
+
+   (Use the `database_name` from `wrangler.jsonc` if yours differs.)
+2. Put the id(s) in `OPS_OPERATOR_USER_IDS` for that env in `wrangler.jsonc`
+   (`"id1,id2"`) and deploy.
+3. Delete the now-unused secret:
+
+   ```bash
+   pnpm wrangler secret delete OPS_DASHBOARD_PASSWORD --env staging
+   pnpm wrangler secret delete OPS_DASHBOARD_PASSWORD --env production
+   ```
+
+Until step 2 is deployed, `/ops` is reachable only by CI (OIDC).
+
+**`GET /ops/health`** (same auth as the rest of `/ops`) is the machine-readable
+health check for external probes. It always answers HTTP 200 — a failing check
+is data, and the caller decides — with `{ ok, warnings, time, checks }`. Each
+check is `{ ok, severity, value, threshold }`; thresholds are constants at the
+top of `routes/ops.ts`. Top-level `ok` is true when every **critical** check
+passes; `warnings` is true when any **warning** check fails (a large install
+always has a few broken user feeds/targets, so those must not turn the platform
+red).
+
+| check | severity | fails when |
+| --- | --- | --- |
+| `cronTick` | critical | no family has finished a cron tick in 30 min |
+| `staleFamilies` | critical | a family's last tick is older than 45 min, or it never ticked and was created over 45 min ago (up to 20 listed, `count` is the total) |
+| `kek` | critical | the envelope-encryption key is unusable (same rule as `/health`) |
+| `failingFeeds` | warning | non-paused feeds with `consecutiveFailures >= 3`: at least 2 **and** over 25% |
+| `mirrorFailures` | warning | target calendars whose latest mirror pass failed in the last hour: at least 2 **and** over 25% |
+
+Warning checks report `{ count, total, ratio }`. Liveness is
+`families.last_tick_at`, stamped by `runFamilyTick` at the end of every tick that
+wasn't skipped, whether or not a stage failed. One row per family, so the
+queries are bounded by family count, not history. The migration that adds the
+column stamps existing families with the migration time, so they are not all
+stale until the first tick after a deploy.
 
 **Request telemetry (Analytics Engine)**. Staging and production write one
 Workers Analytics Engine data point per API request — route *pattern* (never
@@ -245,7 +318,12 @@ status class and latency — to the `ANALYTICS` binding
 (`middleware/telemetry.ts`). Datasets are `igt_ops_staging` / `igt_ops_prod`; they
 are created on the first write, so there is nothing to provision in Terraform.
 Analytics Engine needs Workers Paid and is billed on usage above the plan's
-included allowance; data is kept for 90 days. `/health*` and `/ops*` aren't
+included allowance; data is kept for 90 days. Each point also carries the
+serving Worker version id (blob5, from the `CF_VERSION_METADATA` `version_metadata`
+binding; `unknown` where unbound), and `runFamilyTick` logs the version at its
+start and end. `GET /ops/versions?minutes=N` (default 60, 5–1440) reports requests,
+5xx rate and p95 latency per version id, for judging a canary; like
+`/ops/requests` it returns `configured: false` until the read-side secrets are set. `/health*` and `/ops*` aren't
 recorded, and local dev and tests leave `ANALYTICS` unbound, which makes
 telemetry a no-op.
 
@@ -305,38 +383,48 @@ at it:
    distinct `KekVersionNotConfiguredError` (logged by
    `resolveAccountCredential`) rather than silently failing.
 
-### 7. Single-subdomain layout (one Worker serves API + web + redirect)
+### 7. Host layout (one Worker serves the app, the site, and the legacy host)
 
-Staging is configured to host everything on **one** subdomain
-(`staging.igt.kylebjordahl.com`), served by the API Worker:
+Each environment's one Worker serves several hostnames and picks what to serve
+from the request's host (`hostRole` in `apps/api/src/index.ts`):
 
-| Path | Serves |
-| --- | --- |
-| `/api/*` | the API (the Worker strips the `/api` prefix) |
-| `/app/*` | the Flutter **web client** (static assets, with SPA deep-link fallback) |
-| `/` (and anything else) | redirect → `/app/` |
+| Host | Staging | Production | Serves |
+| --- | --- | --- | --- |
+| app (`PUBLIC_ORIGIN`) | `app.staging.igt.fyi` | `app.igt.fyi` | `/api/*` → the API (prefix stripped); `/.well-known/apple-app-site-association`; everything else → the Flutter **web client** at the root (SPA fallback). `/legal/*` and the old `/app/*` prefix 301 away. |
+| site (`SITE_ORIGIN`) | `www.staging.igt.fyi` | `www.igt.fyi` | `/` → the public homepage (`lib/home.ts`; Google's OAuth verification reviews it); `/legal/privacy`, `/legal/terms` → the Privacy Policy / Terms of Service from `apps/api/legal/*.md`. `/legal` itself 301s to `/` (from every host). Anything else 301s to the app host. |
+| alias (any other routed host) | `staging.igt.kylebjordahl.com` | `igt.kylebjordahl.com`, `igt.fyi` | `/api/*` and the AASA, as before — **installed app builds before the domain move call this host's `/api`, so never remove its route**. `/` and `/legal/*` 301 to the site; everything else (incl. `/app/…`) 301s to the same path on the app host, so already-sent invite and sign-in links (`/app/#invite=…`) still land, with the fragment carried across by the browser. Invite and magic links *requested* through this host (by an older app build) stay on its `/app/`, the only path that build claims for Universal Links (`lib/hosts.ts#appLinkBase`). A web sign-in started here is sent to the app host first, where its callback lands. |
 
-This is wired in `apps/api/wrangler.jsonc` under `env.staging`:
-- a **custom-domain route** (`staging.igt.kylebjordahl.com`), and
-- an **`assets`** binding (`directory: ./public`, `binding: ASSETS`). CI runs
-  `flutter build web --base-href /app/ --dart-define=API_BASE_URL=/api` and
-  stages it into `apps/api/public/app/` before `wrangler deploy`, so the web
-  client calls the API on the **same origin** at `/api`.
+This is wired in `apps/api/wrangler.jsonc` per env:
+- **custom-domain routes** for every host above, and `PUBLIC_ORIGIN` /
+  `SITE_ORIGIN` naming the app and site hosts;
+- an **`assets`** binding (`directory: ./public`, `binding: ASSETS`,
+  `run_worker_first: true` — so the host routing sees every request; without it
+  `www.…/index.html` would serve the web app). CI runs
+  `flutter build web --base-href / --dart-define=API_BASE_URL=/api` and stages
+  it as `apps/api/public/` before `wrangler deploy`, so the web client calls
+  the API on the **same origin** at `/api`.
 
 The routing is gated on the `ASSETS` binding, so local `wrangler dev` and the
 tests (no binding) still serve the API directly at the root.
 
 **Prerequisites:**
-1. The parent zone (`kylebjordahl.com`, or a delegated `igt.kylebjordahl.com`)
-   must be on **Cloudflare** — `custom_domain: true` provisions the
-   `staging.igt.kylebjordahl.com` DNS record + TLS cert automatically.
-2. The API token needs **Zone · DNS · Edit** + **Zone · Workers Routes · Edit**
-   on that zone (in addition to the account scopes in §1).
-3. **Native (iOS) clients** aren't same-origin — build them with
-   `--dart-define=API_BASE_URL=https://staging.igt.kylebjordahl.com/api`.
+1. Both zones (`igt.fyi` and the legacy `kylebjordahl.com`) must be on
+   **Cloudflare** in this account — `custom_domain: true` provisions each
+   hostname's DNS record + TLS cert automatically (deeper names like
+   `app.staging.igt.fyi` included — the custom domain gets its own
+   certificate), and a deploy naming a host in a zone the account doesn't have
+   fails. Delete any existing DNS record for those hostnames first (a
+   registrar's parking CNAME, say): a custom domain can't be created over one.
+2. The API token needs **Zone · DNS · Edit**, **Zone · Workers Routes · Edit**
+   and **Zone · Zone WAF · Edit** on both zones (in addition to the account
+   scopes in §1).
+3. **Native clients** aren't same-origin — they're built with
+   `--dart-define=API_BASE_URL=https://app.igt.fyi/api` (staging:
+   `https://app.staging.igt.fyi/api`; see `deploy.yml`).
 
-Production mirrors this on `igt.kylebjordahl.com` (`routes` + `assets` blocks
-under `env.production`) — same prerequisites apply to that zone.
+Web sessions are a host-only cookie, so a browser that was signed in on the
+legacy host signs in once more on the app host. Native sessions are bearer
+tokens and don't care which host they're sent to.
 
 **Telling the two apart:** every client build (web and iOS) also gets
 `--dart-define=APP_ENV=staging|production`. Staging draws a small amber "BETA"
@@ -510,17 +598,20 @@ auth rejection would (`{"error":"too_many_requests"}`), not Cloudflare's
 default HTML block page.
 
 Unlike the D1/Queue resources above, this rule is **zone-scoped**, so it
-needs the zone backing your custom domain (§7) — set `cloudflare_zone_id` in
-your `*.tfvars` for a local apply (find it on the zone's Overview page in the
+needs the zones backing the custom domains (§7) — set `cloudflare_zone_id`
+(the legacy `kylebjordahl.com` zone) and `cloudflare_igt_fyi_zone_id` (the
+`igt.fyi` zone; its own ruleset, `rate_limiting_igt_fyi`) in your `*.tfvars`
+for a local apply (find it on the zone's Overview page in the
 dashboard) and make sure the API token has the **Zone · Zone WAF · Edit**
 permission from §1. If you haven't set up a custom domain yet, this resource
 has nothing to attach to — hold off on `terraform apply` for it until §7 is
 done.
 
-**CI needs this too, as a repo secret**: `deploy.yml` passes it to Terraform
-as `TF_VAR_cloudflare_zone_id: ${{ secrets.CLOUDFLARE_ZONE_ID }}`. Since
-staging and production share one parent zone (§7), a single repo-level
-`CLOUDFLARE_ZONE_ID` secret covers both — set it once (Settings → Secrets and
+**CI needs these too, as repo secrets**: `deploy.yml` passes them to Terraform
+as `TF_VAR_cloudflare_zone_id: ${{ secrets.CLOUDFLARE_ZONE_ID }}` and
+`TF_VAR_cloudflare_igt_fyi_zone_id: ${{ secrets.CLOUDFLARE_IGT_FYI_ZONE_ID }}`.
+Since staging and production share each zone (§7), one repo-level secret per
+zone covers both environments — set them once (Settings → Secrets and
 variables → Actions). The `cloudflare_zone_id` variable has no default, and
 the `terraform apply` step runs with `-input=false`, so a missing secret now
 fails the "Terraform apply" step immediately with a clear "no value for
@@ -811,12 +902,16 @@ binding is accepted before them.
 1. **Workers Paid plan** (Workers & Pages → Plans). The free plan can only mail
    addresses verified in your own Cloudflare account.
 2. **Onboard the sending domain**: Compute → Email Service → Email Sending →
-   *Onboard Domain* → `igt.kylebjordahl.com`. Cloudflare writes and locks its
+   *Onboard Domain* for each sender domain (`igt.fyi`, and the legacy `igt.kylebjordahl.com`). Cloudflare writes and locks its
    own SPF, DKIM, DMARC and `cf-bounce` MX records. Don't also declare them in
    Terraform. Verification usually takes 5–15 minutes.
-3. **Check the senders** match that domain: `ORGANIZER_EMAIL` is
-   `noreply.staging@igt.kylebjordahl.com` (staging) and
-   `noreply@igt.kylebjordahl.com` (production). `PUBLIC_ORIGIN` must be set too:
+3. **Check the senders** match an onboarded domain: `ORGANIZER_EMAIL` is
+   `noreply.staging@igt.fyi` (staging) and `noreply@igt.fyi` (production).
+   Invites sent before the move to `igt.fyi` name
+   `noreply@igt.kylebjordahl.com` as ORGANIZER, so updates and cancellations
+   to them now come from a different organizer address. Keep
+   `igt.kylebjordahl.com` onboarded as a sending domain anyway, so going back
+   is only the `ORGANIZER_EMAIL` change. `PUBLIC_ORIGIN` must be set too:
    verification and unsubscribe links are built from it.
 4. **Deploy staging** and try it: add an email output for your own address,
    confirm the link, claim a task, and check the invite arrives with SPF/DKIM
@@ -834,6 +929,278 @@ verification and invite mail carries a link (and RFC 8058 one-click
 stops everything from every output to that address, in every family, and
 blocks new confirmation requests to it. The page it lands on offers an undo.
 
+**Replies to the organizer** (accepting an invite) are received and dropped.
+Every invite names `ORGANIZER_EMAIL` as ORGANIZER and asks for an RSVP, so
+accepting one makes the recipient's calendar mail a reply to that address;
+with nothing receiving mail there, the reply bounced back to whoever accepted.
+Terraform enables Cloudflare Email Routing on `igt.fyi`
+(`cloudflare_email_routing_dns`, in staging's state since the zone is shared)
+and adds a Drop rule for each environment's organizer address
+(`cloudflare_email_routing_rule.organizer_replies`). Enabling it makes
+Cloudflare write and lock its own MX, SPF and DKIM records on the `igt.fyi`
+apex; it doesn't touch the Email Sending records on `cf-bounce`. There is no
+catch-all, so mail to any other `igt.fyi` address is rejected.
+
+- **Before merging a change that adds these resources** (or a fresh account's
+  first deploy), give the CI API token **Zone · Zone Settings · Edit** and
+  **Zone · Email Routing Rules · Edit** on `igt.fyi` (§1). Without them the
+  "Terraform apply" step fails and the deploy stops there.
+- **Changing an organizer address** means changing its entry in
+  `local.organizer_email` (`infra/terraform/main.tf`) along with
+  `ORGANIZER_EMAIL`, or replies to it are rejected.
+- **The legacy `igt.kylebjordahl.com` address can't get this.** Email Routing
+  needs exclusive control of a zone's apex MX, and `kylebjordahl.com` receives
+  iCloud mail. So accepting an invite sent before the move to `igt.fyi`
+  (step 3), which names `noreply@igt.kylebjordahl.com` as ORGANIZER, still
+  bounces, and going back to that sender would bring the bounces back.
+- Replies are thrown away unread. Recording RSVPs means pointing the rule at
+  the Worker instead (issue #10).
+
+### 13. igt.fyi zone hardening (Terraform)
+
+`infra/terraform/zone_hardening.tf` manages zone-wide security settings on
+`igt.fyi`. Like the rate-limit ruleset and Email Routing (§9, §12) these are
+**singletons: only staging's state manages them** (`count = var.environment ==
+"staging" ? 1 : 0`), because both environments share the zone. Production's
+plan never touches them.
+
+**Owner step before the first apply:** add **Zone · Zone Settings · Edit**,
+**Zone · DNS · Edit** and **Zone · Bot Management · Edit** (scoped to `igt.fyi`)
+to the deploy API token (§1). Until then the staging "Terraform apply" step
+fails on these resources.
+
+What is enabled:
+
+- `always_use_https = on`: plain-HTTP requests get a redirect to HTTPS.
+- `min_tls_version = 1.2` (was 1.0). TLS 1.3 stays on. Clients older than TLS
+  1.2 can no longer connect; the iOS/Android apps and current browsers are fine.
+- **HSTS**, staged: `max_age = 86400` (1 day), `include_subdomains = false`,
+  `preload = false`, `nosniff = true`. The short max-age makes a mistake cheap to
+  undo. Plan: after a clean week raise `max_age` to 15552000 (6 months) in
+  `zone_hardening.tf`. `include_subdomains` and especially `preload` are owner
+  decisions: preload is effectively irreversible (browser lists take months to
+  drop a domain), so it stays off.
+- **DNSSEC**: `cloudflare_zone_dnssec.igt_fyi` signs the zone. It is **not
+  active until the DS record is added at the registrar**. Read it from the
+  `igt_fyi_dnssec_ds` Terraform output (or the dashboard: DNS → Settings →
+  DNSSEC) and add it at the registrar; this is manual unless the registrar is
+  Cloudflare. Remove the DS at the registrar before ever disabling DNSSEC, or
+  validating resolvers will fail to resolve the domain.
+- **AI crawler controls** (`cloudflare_bot_management.igt_fyi`):
+  `ai_bots_protection = "block"` and Cloudflare-managed `robots.txt`, matching
+  the `kylebjordahl.com` zone.
+
+Deliberately **not** enabled or managed:
+
+- **Bot Fight Mode** (`fight_mode` is pinned to `false`). It cannot be skipped
+  by WAF rules, so it would block the CI smoke checks and possibly native API
+  clients. (`kylebjordahl.com` has it on, which is why automated checks must not
+  target those legacy hosts.)
+- **Under Attack mode**: an interactive challenge on every request that breaks
+  API clients and automation; reserve it for an active incident, by hand.
+- **0-RTT**: replayable early data on a zone with state-changing `POST` APIs.
+- **`ssl`** stays `full` and is not managed. The app/site hostnames are Worker
+  custom domains, which have no origin to connect to, so `strict` would change
+  nothing for them. Setting it would only matter for a future proxied record that
+  points at a real origin, and then it should be decided with that origin.
+- Settings already at a good value (`tls_1_3`, `browser_check`,
+  `automatic_https_rewrites`, `email_obfuscation`) are left alone. The Free
+  Managed Ruleset and L7 DDoS protection are already deployed by Cloudflare.
+
+### 14. Smoke probes (GitHub OIDC)
+
+CI probes authenticate to the Worker with a GitHub Actions OIDC token; there is
+no shared secret to provision. The trust policy is non-secret vars in
+`apps/api/wrangler.jsonc` (per env, already set), described in
+[AUTH.md § Probe auth](AUTH.md#probe-auth-github-actions-oidc):
+
+| Var | Staging | Production |
+|---|---|---|
+| `GITHUB_OIDC_AUDIENCE` | `igt-smoke-staging` | `igt-smoke-production` |
+| `GITHUB_OIDC_ENVIRONMENT` | `smoke-staging` | `smoke-production` (reviewer-free GitHub Environments, see §3) |
+| `GITHUB_OIDC_REPOSITORY_ID` | `1283609185` | `1283609185` |
+| `GITHUB_OIDC_WORKFLOW_REFS` | `deploy.yml`, `deploy-staging.yml` @ main | `deploy.yml`, `deploy-production.yml` @ `v*` tags; `prod-check.yml` @ main and `v*` tags |
+| `SMOKE_USER_ID` | `""` until step below | `""` until step below |
+
+Workflows that mint a token need `permissions: id-token: write`, must run their
+probe job in the GitHub Environment named by `GITHUB_OIDC_ENVIRONMENT`, and
+request audience `igt-smoke-<env>`. The token's `job_workflow_ref` is the file
+that **defines the job**, which is why the probe jobs live in `deploy.yml` and
+`prod-check.yml` (the files the Worker trusts) and share their steps through the
+composite action `.github/actions/smoke`, not a separate reusable workflow.
+
+#### Smoke tests and the production check
+
+- **Staging**: after `deploy`, the `smoke-staging` job in `deploy.yml` (GitHub
+  Environment `smoke-staging`) installs Chromium (browser cache keyed on the
+  pinned Playwright version), runs `pnpm nx run @igt/smoke:smoke` against
+  `app.staging.igt.fyi` / `www.staging.igt.fyi`, and uploads the HTML report as
+  an artifact. Staging is still a straight `wrangler deploy`: the smoke runs
+  *after* the new code is live, so it detects a bad deploy rather than
+  preventing one. A failure fails the staging run (and `verify` refuses to
+  promote that SHA).
+- **Production check** (`prod-check.yml`): the same suite against
+  `app.igt.fyi` / `www.igt.fyi` (Environment `smoke-production`) every 4 hours,
+  on `workflow_dispatch`, and callable with `workflow_call`. It includes
+  `/api/ops/health`. On failure it opens a GitHub issue labelled `prod-check`
+  (or comments on the open one) with the run link and the failing tests; on the
+  next green run it comments and closes it. The `prod-check` label is created
+  on first failure if missing. The suite never probes the legacy
+  `kylebjordahl.com` hosts (Bot Fight Mode there).
+- Reports: the Actions run's `smoke-report-*` artifact holds the Playwright HTML
+  report and `junit.xml`. Tokens are masked by the suite and never written to
+  them.
+
+**Manual owner steps for the smoke/check pipeline:**
+
+1. Create GitHub Environments `smoke-staging` and `smoke-production` (§3): no
+   reviewers; deployment branches `main` (and `v*` tags for production).
+2. Create GitHub Environment `canary-soak` (§3): 60-minute wait timer, no
+   reviewers; deployment branches `main` and tags `v*`. The production ramp
+   needs it (see "Production canary ramp").
+3. Create the smoke account (below) in each env. Until then the authenticated
+   specs skip and only the unauthenticated + `/ops/health` checks run.
+4. After merging, **deploy staging and production once** so the new
+   `GITHUB_OIDC_ENVIRONMENT` values reach the Workers. Until production is
+   redeployed, its OIDC checks fail the `environment` claim (and the first
+   scheduled `prod-check` will open an issue).
+
+The smoke suite itself is the Nx project `apps/smoke` (Playwright, see its
+[README](../apps/smoke/README.md)); run it with `pnpm nx run @igt/smoke:smoke`
+and `SMOKE_*` env vars. It is not a `test` target, so `run-many -t test` never
+hits a live environment. **Where the job lives matters:** the token's
+`job_workflow_ref` is the workflow file that *defines the job*, so the job that
+runs the suite must be in a trusted workflow file (`deploy.yml`,
+`prod-check.yml`), not in a separate reusable smoke workflow, unless that file
+is added to `GITHUB_OIDC_WORKFLOW_REFS`. Without OIDC (or without
+`SMOKE_USER_ID`) the authenticated specs skip and the rest still run.
+
+**Manual step per env: create the smoke account and set `SMOKE_USER_ID`.**
+Until you do, `POST /api/auth/smoke-session` returns 404 (OIDC-authenticated
+`/ops` calls work regardless).
+
+1. Sign in once to the env as a dedicated throwaway identity (for example a
+   magic link to a mailbox you own that isn't a real family member), and
+   create a small family for it. Don't connect real calendar accounts.
+2. Find its id: `cd apps/api && pnpm wrangler d1 execute <db> --env <env>
+   --remote --command "select id, username from users where username = '<email>'"`.
+3. Put that id in `SMOKE_USER_ID` for the env in `wrangler.jsonc` and deploy.
+   The id is not a secret.
+4. To turn it off again, set it back to `""` and deploy.
+
+## Production canary ramp
+
+Publishing a release runs `deploy.yml` with `environment: production`, which
+does **not** `wrangler deploy`. It ramps traffic onto the new Worker **Version**
+(Cloudflare gradual deployments) and rolls back automatically:
+
+```
+deploy job : record current version (old) -> migrations -> versions upload (new)
+             -> versions deploy new@0% old@100%
+canary-smoke   Playwright suite pinned to `new` (0% traffic, by header)
+ramp-10        new@10%  old@90%
+wait-10        60-minute wait (GitHub Environment `canary-soak`, no runner held)
+gate-10        compare canary to baseline (below)
+ramp-50        new@50%  old@50%
+wait-50        60-minute wait
+gate-50        compare again
+ramp-100       new@100%   (+ `wrangler triggers deploy`)
+smoke-final    Playwright suite, no override: what users get
+post-deploy-check   prod-check.yml (suite + issue open/close)
+backend-live   gates TestFlight/Play uploads: 100% reached and final smoke green
+rollback       if any job above failed or the run was cancelled: old@100%
+```
+
+A release therefore takes at least two hours plus the suite runs. The waits are
+jobs on the `canary-soak` Environment: its wait timer queues the job without a
+runner, and the job itself only `echo`s. The soak jobs cannot call the API (their
+OIDC `environment` claim would be `canary-soak`, which the Worker does not
+trust), so each soak is followed by a separate **gate** job in `smoke-production`.
+
+**The gate** (`tools/canary-gate.mjs`, pure decision in `evaluateGate`, tests in
+`tools/canary-gate.test.mjs`) mints an OIDC token, then reads
+`GET /api/ops/versions?minutes=60` and `GET /api/ops/health`. It fails if:
+
+- `/ops/health` `ok` is not `true` (any failing critical check);
+- the canary's 5xx rate is above the previous version's rate **+ 0.5 percentage
+  points** (0.005);
+- the canary's p95 latency is above **1.3x** the previous version's p95.
+
+If the canary served **fewer than 50 requests** in the window, the comparison is
+skipped and the gate passes with a `::warning::` (insufficient traffic: the
+smoke test is then the signal). The same warning-and-pass applies if request
+telemetry isn't configured (`configured:false`), or if the previous version has
+no traffic to compare against (the canary is then held to a 0.5% 5xx rate and
+its latency is not compared). Health is always enforced. The gate's own
+requests carry the version-override header for the canary: only the new version
+trusts the `smoke-production` OIDC environment, and the old one may not even
+have `/ops/versions`, so an unpinned call could land on the wrong side of the
+split.
+
+**Rollback.** The `rollback` job runs `wrangler versions deploy <old>@100%` when
+any ramp job fails *or the run is cancelled* (cancelling the run is how to abort
+a ramp). It never runs if nothing was changed: it requires the `deploy` job to
+report that the new version entered the deployment and to have recorded the
+previous version. A failing `post-deploy-check` does not roll back (it opens the
+`prod-check` issue). Migrations are never rolled back; that is why they must be
+expand/contract (see Notes below, and the CI job `Schema compat (previous
+release)`).
+
+**Manual rollback.** Later, or if the job couldn't: `cd apps/api && pnpm
+wrangler versions list --env production`, then `pnpm wrangler versions deploy
+<good-version-id>@100% --env production -y`. (`pnpm wrangler rollback --env
+production` also works.) A deployment left split by an interrupted run makes the
+next release's `deploy` job refuse to start; deploy one good version at 100% by
+hand to clear it.
+
+**What `versions upload` does and doesn't carry.** It uploads the code, the
+static assets (`./public`, built before it as for `wrangler deploy`), bindings and
+`vars`, and inherits existing secrets. It does **not** apply routes/custom
+domains, cron triggers or queue-consumer settings, which only `wrangler deploy`
+does. `ramp-100` runs `wrangler triggers deploy` for routes and crons (it warns
+rather than fails); a change to queue-consumer settings (`max_batch_size` etc.)
+needs a one-off `cd apps/api && pnpm wrangler deploy --env production`.
+
+**Version affinity (web client version skew).** Static assets are per Version,
+and Flutter's `main.dart.js` is not content-hashed, so with a random per-request
+split a browser could load `index.html` from one version and its scripts from the
+other. Terraform (`infra/terraform/version_affinity.tf`) therefore adds a
+request-header Transform Rule on the `igt.fyi` zone (phase
+`http_request_late_transform`, which runs before version selection) that sets
+`Cloudflare-Workers-Version-Key` to `ip.src` for `app.igt.fyi`, `www.igt.fyi`
+and `igt.fyi`. Requests with the same key get the same version for a given
+deployment, and a key on the new version stays there as the percentage rises
+([Cloudflare docs](https://developers.cloudflare.com/workers/versions-and-deployments/gradual-deployments/version-affinity/)).
+Notes:
+
+- Like the other `igt.fyi` zone resources it is a **singleton managed only by
+  staging's Terraform state**. A zone has one ruleset per phase, so applying it
+  replaces any hand-made request-header Transform Rules on `igt.fyi` (none today).
+  It needs the token permission **Zone · Transform Rules · Edit** (§1).
+- The key is the client IP (the docs' option for anonymous clients). Clients
+  behind one NAT/VPN share a version, and a client whose IP changes mid-session
+  (mobile network switch, CGNAT) can switch versions and may hit a mixed load
+  during a ramp. It is a mitigation, not a guarantee.
+- Staging is not ramped, so staging hostnames get no key.
+- Requests that carry `Cloudflare-Workers-Version-Overrides` (the smoke and gate
+  jobs pin themselves to the canary) are excluded from the rule, because the docs
+  don't say how an override and a key interact.
+- Not verified: that the Free plan accepts this rule (`terraform apply` will
+  say), and the rule's behaviour under a real split.
+
+**Things to know**
+
+- The `Deploy` concurrency group is held for the whole ramp (2+ hours), so
+  **staging deploys queue behind a production ramp**, and only the newest pending
+  run survives (older pending ones are cancelled). Expect staging to lag during a
+  release.
+- The mobile store uploads (`testflight-upload`, `play-upload`) wait for the
+  `backend-live` job: for production that is the 100% step plus the final smoke,
+  so a rolled-back release never ships a store build. For staging it is just the
+  backend deploy, as before.
+- Probe jobs and traffic jobs have no GitHub Environment approval; the
+  `production-backend` approval (if you set reviewers) is asked once, at `deploy`.
+
 ## Day-to-day flow
 
 - **Staging**: merge to `main` → once `CI` passes, `Deploy staging` runs
@@ -842,26 +1209,34 @@ blocks new confirmation requests to it. The page it lands on offers an undo.
   `play-build` also archive and sign the staging flavor in parallel with the
   backend deploy, and `testflight-upload` / `play-upload` push them to
   TestFlight and Play's internal track once both that build and the backend
-  deploy succeed (see §8 and §11).
+  deploy succeed (see §8 and §11). The staging smoke job (§14) runs after the
+  backend deploy; a failure marks the run red.
 - **Production**: every successful staging deploy also creates/updates a
   **draft** release (`draft-release` job, `deploy-staging.yml`) tagged with
   the same next-version guess the `version` job (`deploy.yml`) computed for
   that run's staging TestFlight build (Conventional Commits since the last
   real tag — see §8) and targeting the commit that just passed staging. So
-  when staging looks good: **Releases → open the existing draft (already
+  when staging looks good (smoke green — `verify` enforces it): **Releases → open the existing draft (already
   correctly tagged and targeted) → Publish**. That fires `Deploy production`,
   which waits for your approval (if you set required reviewers) before
-  deploying. Publishing is the only manual step — nothing to hand-type, and
+  ramping. Publishing is the only manual step — nothing to hand-type, and
   no separate `git tag`/push.
-- **Rollback**: re-run a previous successful `Deploy production` run, or
-  `cd apps/api && pnpm wrangler rollback --env production`.
+- **Rollback**: automatic during a release: any failed ramp step, smoke test or
+  canary gate (or cancelling the run) redeploys the previous version at 100%.
+  Afterwards, by hand: `cd apps/api && pnpm wrangler versions deploy
+  <good-version-id>@100% --env production -y` (list ids with `pnpm wrangler
+  versions list --env production`), or `pnpm wrangler rollback --env production`.
+  Re-running an old `Deploy production` run now ramps that release as a new
+  version rather than flipping back instantly. See "Production canary ramp".
 
 ## Verifying a deploy
 
 ```bash
-curl https://staging.igt.kylebjordahl.com/api/health   # → { ok: true, ... }
-curl -sI https://staging.igt.kylebjordahl.com/         # → 302 to /app/
-open https://staging.igt.kylebjordahl.com/app/         # the web client
+curl https://app.staging.igt.fyi/api/health             # → { ok: true, ... }
+open https://app.staging.igt.fyi/                       # the web client
+curl -sI https://www.staging.igt.fyi/                   # → 200, the homepage
+curl https://staging.igt.kylebjordahl.com/api/health    # legacy host: still the API
+curl -sI https://staging.igt.kylebjordahl.com/app/      # → 301 to app.staging.igt.fyi/
 cd apps/api && pnpm wrangler tail --env staging        # live logs
 ```
 
@@ -870,6 +1245,17 @@ cd apps/api && pnpm wrangler tail --env staging        # live logs
 - **Migrations** are applied by `wrangler d1 migrations apply` against the
   `d1_migrations` table — additive and idempotent. Generate new ones with
   `pnpm db:generate` (Drizzle) and commit `libs/db/migrations/*`.
+- **Migrations must be backward compatible with the previous release
+  (expand/contract).** The pipeline applies migrations before deploying, and
+  never rolls them back, so during a canary ramp and after a rollback the
+  *previous* release's code runs against the *new* schema. Add columns/tables
+  (nullable or defaulted) in one release; drop, rename or tighten them only in a
+  later release, after nothing deployed reads or writes them. The CI job
+  `Schema compat (previous release)` runs the latest release tag's API tests
+  (`vitest run --root apps/api`) against HEAD's `libs/db/migrations` and fails
+  the PR if a migration breaks them. It picks the tag with
+  `git describe --tags` (published releases only; skipped with a notice if there
+  is none).
 - **Resetting staging data (destructive)** — the external-accounts + input/output
   feeds change (#26) is a breaking data-model reset with no clean migration (no
   real customers yet). The migration history is squashed to a single baseline. To
@@ -895,6 +1281,15 @@ cd apps/api && pnpm wrangler tail --env staging        # live logs
   the optional `OUTBOUND_ALLOWED_HOSTS` var to a comma-separated list of
   `host` / `host:port` entries — that's the only escape hatch; there is no
   "disable the guard" switch.
+- **The cron fans out per family through the delivery queue.** Each `*/15`
+  tick enqueues one `family-pipeline` message per family onto
+  `DELIVERY_QUEUE`, and the queue consumer runs that family's ingest →
+  read-back → task-gen → mirror pipeline (`runFamilyTick`), so no single
+  invocation carries every family. Queue-consumer CPU defaults to 30 s per
+  invocation; `wrangler.jsonc` sets `limits.cpu_ms` to 300000 (the Workers Paid
+  maximum), which named envs inherit. It is a ceiling, not a charge, and it
+  applies to the Worker's other invocations (HTTP requests) too. Raising it
+  needs **Workers Paid**, which the email and analytics bindings already do.
 - **Outbound email** (magic-link sign-in and email invite outputs) is covered
   in §12.
 - The **web client** is built in CI and served by the same Worker under `/app`

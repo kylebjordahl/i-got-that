@@ -12,9 +12,10 @@ import {
   isNotNull,
   isNull,
   lte,
+  memberCalendars,
 } from '@igt/db';
 import {
-  buildTextEmailMime,
+  buildHtmlEmailMime,
   type DeliveryEvent,
   type DeliveryTarget,
   EmailImipProvider,
@@ -24,6 +25,7 @@ import {
 import { geoKey, type EmailOutputEventKind, type EmailOutputFilters } from '@igt/domain';
 import type { Outbox } from '../lib/email.js';
 import { randomToken, sha256hex } from '../lib/crypto.js';
+import { transactionalEmailHtml } from '../lib/email-template.js';
 import {
   claimedTaskMeta,
   type ClaimedTaskMeta,
@@ -34,6 +36,7 @@ import {
   mirroredSummary,
   type SyncResult,
 } from './mirror.js';
+import { endsAtOrAfter } from './synthesis.js';
 
 type CalendarEventRow = typeof calendarEvents.$inferSelect;
 type EmailOutputRow = typeof emailOutputs.$inferSelect;
@@ -106,9 +109,11 @@ function hashInvite(
   alertMinutes: number[],
   timezone: string | undefined,
   paddedMinutes: number,
+  masked: boolean,
 ): string {
   const parts = [
     summary,
+    masked ? 'm' : '',
     String(paddedMinutes),
     event.dtstart.toISOString(),
     event.dtend ? event.dtend.toISOString() : '',
@@ -118,6 +123,9 @@ function hashInvite(
     event.description ?? '',
     alertMinutes.join(','),
     timezone ?? '',
+    // Bump when the invite's .ics shape changes in a way recipients should
+    // pick up (ics2: embedded VTIMEZONE), so live invites are re-sent once.
+    'ics2',
   ].join('|');
   let h = 5381;
   for (let i = 0; i < parts.length; i++) h = ((h << 5) + h) ^ parts.charCodeAt(i);
@@ -160,9 +168,11 @@ function padForTravel(
   summary: string,
   minutes: number,
   timezone: string | undefined,
+  masked: boolean,
 ): { start: Date; summary: string; description: string | undefined } {
+  const body = masked ? undefined : (event.description ?? undefined);
   if (minutes <= 0 || event.allDay) {
-    return { start: event.dtstart, summary, description: event.description ?? undefined };
+    return { start: event.dtstart, summary, description: body };
   }
   const note =
     `Includes ${minutes} min travel. ${summary} itself starts at ` +
@@ -170,7 +180,7 @@ function padForTravel(
   return {
     start: new Date(event.dtstart.getTime() - minutes * 60_000),
     summary: `🚗 ${summary}`,
-    description: event.description ? `${note}\n\n${event.description}` : note,
+    description: body ? `${note}\n\n${body}` : note,
   };
 }
 
@@ -244,17 +254,30 @@ export async function syncMemberEmailOutputs(
           inArray(calendarEvents.provenance, ['synthesized', 'claimed_task']),
           isNull(calendarEvents.maskedAt),
           lte(calendarEvents.dtstart, horizon),
+          // Only what hasn't ended: a finished event is forgotten, so there's no
+          // reason to load a member's whole history just to drop it.
+          endsAtOrAfter(calendarEvents.dtstart, calendarEvents.dtend, now),
         ),
       )
-  )
-    .filter((e) => eventEnd(e).getTime() >= now.getTime())
-    .sort((a, b) => a.dtstart.getTime() - b.dtstart.getTime());
+  ).sort((a, b) => a.dtstart.getTime() - b.dtstart.getTime());
   const familyId = verified[0]!.familyId;
   const timezones = await linkTimezones(db, familyId);
-  const claimedTasks = await claimedTaskMeta(db, familyId);
+  // Last resort for events with no feed zone (a feed that advertises none, a
+  // claimed task whose source event is gone): the zone the member's own target
+  // calendar is in, rather than bare UTC.
+  const [memberCal] = await db
+    .select({ timezone: memberCalendars.timezone })
+    .from(memberCalendars)
+    .where(eq(memberCalendars.familyMemberId, memberId))
+    .limit(1);
+  const fallbackTimezone = memberCal?.timezone ?? undefined;
+  const claimedTasks = await claimedTaskMeta(
+    db,
+    candidates.flatMap((e) => (e.taskId ? [e.taskId] : [])),
+  );
   const provider = new EmailImipProvider(outbox.send, outbox.from);
-  // Only loaded when some output pads for travel: it reads the member's whole
-  // calendar to place them before each trip.
+  // Only loaded when some output pads for travel: it reads the stretch of the
+  // member's calendar that can precede the trips being invited.
   let travel: TravelContext | null = null;
 
   for (const output of verified) {
@@ -311,15 +334,25 @@ export async function syncMemberEmailOutputs(
     }
 
     const alertMinutes = output.alertMinutes ?? [];
-    if (output.padTravelTime && !travel) travel = await travelContext(db, memberId);
+    if (output.padTravelTime && !travel) {
+      travel = await travelContext(db, memberId, { start: now, end: horizon });
+    }
     for (const event of desired) {
       const task = event.taskId ? claimedTasks.get(event.taskId) : undefined;
-      const timezone = event.linkId ? timezones.get(event.linkId) : task?.timezone;
+      const timezone =
+        (event.linkId ? timezones.get(event.linkId) : task?.timezone) ?? fallbackTimezone;
       const travelMinutes =
         output.padTravelTime && travel ? eventTravelMinutes(travel, event, task?.type) : 0;
-      const padded = padForTravel(event, mirroredSummary(event), travelMinutes, timezone);
+      const masked = output.maskTitle != null && output.maskTitle.trim() !== '';
+      const padded = padForTravel(
+        event,
+        masked ? output.maskTitle! : mirroredSummary(event),
+        travelMinutes,
+        timezone,
+        masked,
+      );
       const summary = padded.summary;
-      const hash = hashInvite(summary, event, alertMinutes, timezone, travelMinutes);
+      const hash = hashInvite(summary, event, alertMinutes, timezone, travelMinutes, masked);
       const prior = existingByEvent.get(event.id);
       if (prior && prior.payloadHash === hash) continue;
       if (budget <= 0) break;
@@ -334,8 +367,8 @@ export async function syncMemberEmailOutputs(
         end: event.dtend,
         summary,
         description: padded.description,
-        location: event.location ?? undefined,
-        locationGeo: event.locationGeo ?? undefined,
+        location: masked ? undefined : (event.location ?? undefined),
+        locationGeo: masked ? undefined : (event.locationGeo ?? undefined),
         alertMinutes: alertMinutes.length > 0 ? alertMinutes : undefined,
         timezone,
       };
@@ -546,23 +579,35 @@ export async function sendVerification(
     createdAt: now,
   });
   const link = `${opts.linkBase}/email-outputs/verify/${raw}`;
+  const who = opts.requesterIsMember
+    ? `${opts.requesterName} wants to send you calendar invites for their schedule.`
+    : `${opts.requesterName} wants to send you calendar invites for ${opts.memberName}'s schedule.`;
+  const heading = `Confirm invites for ${opts.memberName}`;
+  const expiry = "Didn't expect this? Ignore it. The link expires in 48 hours.";
   await outbox.send(
-    buildTextEmailMime({
+    buildHtmlEmailMime({
       from: outbox.from,
       to: opts.output.email,
       subject: `Confirm calendar invites for ${opts.memberName}`,
       text: [
-        opts.requesterIsMember
-          ? `${opts.requesterName} wants to send you calendar invites for their schedule.`
-          : `${opts.requesterName} wants to send you calendar invites for ${opts.memberName}'s schedule.`,
+        who,
         '',
         'Nothing will be sent unless you confirm here:',
         link,
         '',
-        "If you weren't expecting this, ignore it — the link expires in 48 hours.",
+        expiry,
         '',
         `Never get calendar invites or confirmation requests at this address: ${optOut}`,
       ].join('\n'),
+      html: transactionalEmailHtml({
+        preheader: who,
+        logoUrl: opts.linkBase ? `${opts.linkBase}/email/logo.png` : undefined,
+        heading,
+        paragraphs: [who, 'Nothing is sent unless you confirm.'],
+        button: { label: 'Confirm', url: link },
+        footnote: expiry,
+        footerLink: { label: 'Never get these at this address', url: optOut },
+      }),
       headers: unsubscribeHeaders(optOut),
     }),
     opts.output.email,

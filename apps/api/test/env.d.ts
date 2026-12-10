@@ -12,7 +12,7 @@ declare module 'cloudflare:test' {
     PUBLIC_ORIGIN?: string;
     EMAIL?: SendEmail;
     ALLOW_DEV_TOKENS?: string;
-    OPS_DASHBOARD_PASSWORD?: string;
+    OPS_OPERATOR_USER_IDS?: string;
     // Unbound/unset in tests; declared so a test can supply a deployed env's shape.
     ANALYTICS?: AnalyticsEngineDataset;
     OPS_ANALYTICS_DATASET?: string;

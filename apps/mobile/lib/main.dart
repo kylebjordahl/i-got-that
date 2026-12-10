@@ -2,7 +2,8 @@ import 'dart:async';
 
 import 'package:app_links/app_links.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'app_shell.dart';
 import 'onboarding/join/join_flow.dart';
@@ -10,12 +11,26 @@ import 'onboarding/onboarding_entry.dart';
 import 'onboarding/steps/welcome_step.dart';
 import 'state/auth.dart';
 import 'state/badge.dart';
+import 'state/push_taps.dart';
 import 'state/nav.dart';
 import 'theme/app_theme.dart';
 import 'widgets/app_bottom_nav.dart';
 import 'widgets/env_ribbon.dart';
 
+/// Held for the app's lifetime. Dropping it would let the framework turn the
+/// semantics tree back off, so it is deliberately never released.
+SemanticsHandle? webSemanticsHandle;
+
 void main() {
+  if (kIsWeb) {
+    // Flutter web builds its accessibility (semantics) tree only once a user
+    // asks for it, via the hidden "Enable accessibility" button. Turn it on
+    // up front so the DOM always carries roles and labels: screen readers
+    // need no extra step, and the automated Playwright smoke tests can find
+    // elements by role/label instead of relying on that button.
+    WidgetsFlutterBinding.ensureInitialized();
+    webSemanticsHandle = SemanticsBinding.instance.ensureSemantics();
+  }
   runApp(const ProviderScope(child: CaretakerApp()));
 }
 
@@ -138,35 +153,37 @@ class _AuthedRoot extends StatelessWidget {
     // Only meaningful while signed in, so it mounts and unmounts with the
     // session — see [BadgeSyncScope] for what keeps the app-icon badge honest.
     return BadgeSyncScope(
-      child: Stack(
-        children: [
-          // Inflate the keyboard inset this Navigator's screens see by the
-          // nav pill's own footprint, so their default scroll-into-view
-          // behavior reserves room for it too — PersistentAppNav reads the
-          // real, un-inflated MediaQuery below since it's a sibling, not a
-          // descendant, of this MediaQuery override.
-          MediaQuery(
-            data: mq.viewInsets.bottom > 0
-                ? mq.copyWith(
-                    viewInsets:
-                        mq.viewInsets +
-                        const EdgeInsets.only(bottom: kBottomNavClearance),
-                  )
-                : mq,
-            // Every toast under here floats above the nav pill by default.
-            child: SnackBarsAboveNav(
-              child: Navigator(
-                key: rootNavigatorKey,
-                observers: [AppNavObserver()],
-                onGenerateRoute: (settings) => MaterialPageRoute(
-                  builder: (_) => const AppShell(),
-                  settings: settings,
+      child: PushTapScope(
+        child: Stack(
+          children: [
+            // Inflate the keyboard inset this Navigator's screens see by the
+            // nav pill's own footprint, so their default scroll-into-view
+            // behavior reserves room for it too — PersistentAppNav reads the
+            // real, un-inflated MediaQuery below since it's a sibling, not a
+            // descendant, of this MediaQuery override.
+            MediaQuery(
+              data: mq.viewInsets.bottom > 0
+                  ? mq.copyWith(
+                      viewInsets:
+                          mq.viewInsets +
+                          const EdgeInsets.only(bottom: kBottomNavClearance),
+                    )
+                  : mq,
+              // Every toast under here floats above the nav pill by default.
+              child: SnackBarsAboveNav(
+                child: Navigator(
+                  key: rootNavigatorKey,
+                  observers: [AppNavObserver()],
+                  onGenerateRoute: (settings) => MaterialPageRoute(
+                    builder: (_) => const AppShell(),
+                    settings: settings,
+                  ),
                 ),
               ),
             ),
-          ),
-          const PersistentAppNav(),
-        ],
+            const PersistentAppNav(),
+          ],
+        ),
       ),
     );
   }

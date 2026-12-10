@@ -29,10 +29,54 @@ jobs:
       - uses: ./.github/actions/pnpm-install
       - name: Typecheck
         run: pnpm nx run-many -t typecheck --projects=tag:language:typescript
+      # Dependency-free helper scripts under tools/ (Node's built-in runner).
+      - name: Tools tests
+        run: node --test "tools/**/*.test.mjs"
       # Integration tests run inside workerd via @cloudflare/vitest-pool-workers
       # (real D1/KV/Queue bindings) — no live Cloudflare account needed.
       - name: Unit + integration tests
         run: pnpm nx run-many -t test --projects=tag:language:typescript
+
+  # Expand/contract guard (#325). During a canary ramp or after a rollback the
+  # *previous* release's code runs against the *new* schema (migrations apply
+  # before deploy and are never rolled back). So run the last release tag's API
+  # tests against HEAD's migrations: a failure means a migration breaks code that
+  # is still live (dropped/renamed column, new NOT NULL without a default...).
+  # Rule: AGENTS.md "Architecture notes that bite" / docs/DEPLOYMENT.md gotchas.
+  # The tag comes from `git describe` rather than the releases API: it needs no
+  # token, ignores draft releases (no git tag until published) and is exactly
+  # what production deploys.
+  schema-compat:
+    name: Schema compat (previous release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # full history + tags for `git describe`
+      - name: Check out previous release with HEAD's migrations
+        id: prev
+        run: tools/schema-compat-prepare.sh "$RUNNER_TEMP/previous-release"
+      # Toolchain setup mirrors .github/actions/pnpm-install, but against the
+      # old tree (its own .nvmrc and lockfile), so it can't use that action.
+      - if: steps.prev.outputs.skip != 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: ${{ steps.prev.outputs.dir }}/.nvmrc
+      - if: steps.prev.outputs.skip != 'true'
+        run: corepack enable && corepack prepare pnpm@9 --activate
+      - if: steps.prev.outputs.skip != 'true'
+        name: Install previous release's dependencies
+        working-directory: ${{ steps.prev.outputs.dir }}
+        run: pnpm install --frozen-lockfile
+      # Same command as the `test` target of apps/api. No test at the old tag
+      # asserts on schema shape (the 0027 dedupe test reads that migration by
+      # name, and migrations are append-only), so nothing is excluded. If a
+      # shape-asserting test ever appears, exclude only that file here, with a
+      # comment, never broadly.
+      - if: steps.prev.outputs.skip != 'true'
+        name: API tests at previous release against HEAD migrations
+        working-directory: ${{ steps.prev.outputs.dir }}
+        run: node_modules/.bin/vitest run --root apps/api
 
   flutter:
     name: Flutter (analyze + format + test)
@@ -43,11 +87,18 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          # Pinned, with .fvmrc: bump all of them together (AGENTS.md).
+          flutter-version: 3.50.0
           # Cache the Flutter SDK between runs (the download is the slow part).
           cache: true
       # Fills in the gitignored ephemeral parts of the committed platform
       # runners (ios/, android/, web/); the committed flavor config survives.
-      - run: flutter create . --platforms=ios,android,web --project-name caretaker_app
+      # Flutter >= 3.44's `flutter create` also rewrites pubspec.lock (and
+      # .metadata) with an unpinned resolution, so put the committed ones back
+      # and let `pub-get` below enforce the lock (AGENTS.md, #311).
+      - run: |
+          flutter create . --platforms=ios,android,web --project-name caretaker_app
+          git checkout -- pubspec.lock .metadata
         working-directory: apps/mobile
       # Drive Flutter through Nx with the `ci` configuration (plain `flutter`,
       # no fvm), selected abstractly by language tag. `format` runs after
@@ -57,9 +108,10 @@ jobs:
 
   # The only gate that actually exercises Gradle, the manifest merge, the two
   # flavors and every plugin's Android half — `analyze`/`test` above are pure
-  # Dart and would pass with a broken build.gradle.kts. A debug APK is the
-  # cheapest command that does all of that; the release AAB path is exercised
-  # by the deploy workflow. Deliberately NOT behind an Nx-affected check: PR
+  # Dart and would pass with a broken build.gradle.kts. Debug APKs cover that
+  # cheaply; a release app bundle then covers what only release runs (R8,
+  # symbol stripping, bundle packaging), which used to surface only at deploy
+  # time. Deliberately NOT behind an Nx-affected check: PR
   # checks here stay unfiltered so they never report as a stuck "expected"
   # check.
   android:
@@ -77,12 +129,16 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          # Pinned, with .fvmrc: bump all of them together (AGENTS.md).
+          flutter-version: 3.50.0
           cache: true
       - name: Regenerate ephemeral Android project files
         working-directory: apps/mobile
         run: |
           flutter create . --platforms=android --project-name caretaker_app
-          flutter pub get
+          # `create` rewrites the lock unpinned (#311): restore the committed one.
+          git checkout -- pubspec.lock .metadata
+          flutter pub get --enforce-lockfile
       # Both flavors: they differ in applicationId and manifest placeholders,
       # so a merge failure can hit one and not the other.
       - name: Build debug APK (staging)
@@ -91,6 +147,14 @@ jobs:
       - name: Build debug APK (prod)
         working-directory: apps/mobile
         run: flutter build apk --debug --flavor prod
+      # A release build runs tasks a debug build skips (R8, symbol stripping,
+      # bundle packaging, and release lint when it's on). Those only ran at
+      # deploy time, so #308's toolchain bump broke every staging Play build
+      # while this job stayed green. No upload key here: the release build
+      # type falls back to the debug key (android/app/build.gradle.kts).
+      - name: Build release app bundle (staging)
+        working-directory: apps/mobile
+        run: flutter build appbundle --release --flavor staging
 
   # The iOS twin of `Android (compile)`: the only PR check that runs the Swift
   # compiler over `ios/Runner` (push/geocoding channels, the Siri App Intents)
@@ -111,12 +175,16 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          # Pinned, with .fvmrc: bump all of them together (AGENTS.md).
+          flutter-version: 3.50.0
           cache: true
       - name: Regenerate ephemeral iOS project files
         working-directory: apps/mobile
         run: |
           flutter create . --platforms=ios --project-name caretaker_app
-          flutter pub get
+          # `create` rewrites the lock unpinned (#311): restore the committed one.
+          git checkout -- pubspec.lock .metadata
+          flutter pub get --enforce-lockfile
       - name: Build for the simulator (staging, debug)
         working-directory: apps/mobile
         run: flutter build ios --simulator --debug --flavor staging

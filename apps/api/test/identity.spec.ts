@@ -1,4 +1,19 @@
-import { eq, externalAccounts, getDb, invites as invitesTable, secrets } from '@igt/db';
+import {
+  authTokens,
+  calendarEvents,
+  emailRecipients,
+  eventMirrors,
+  eq,
+  externalAccounts,
+  families,
+  familyMemberFeeds,
+  familyMembers,
+  feeds,
+  getDb,
+  invites as invitesTable,
+  memberCalendars,
+  secrets,
+} from '@igt/db';
 import {
   createExecutionContext,
   env,
@@ -555,6 +570,214 @@ describe('delete account', () => {
   });
 });
 
+describe('delete account: what is erased', () => {
+  function delMe(token: string): RequestInit {
+    return { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } };
+  }
+
+  it('deletes a family whose other members have all lost their login', async () => {
+    const alice = await login('erase-dead-alice@example.com');
+    const bob = await login('erase-dead-bob@example.com');
+    const fam = await call('/families', authed(alice.token, { name: 'Dead Fam' }));
+    const familyId = ((await fam.json()) as { family: { id: string } }).family.id;
+    const addBob = await call(
+      `/families/${familyId}/members`,
+      authed(alice.token, { relationName: 'uncle', isCaretaker: true, isAdmin: true }),
+    );
+    const bobMemberId = ((await addBob.json()) as { member: { id: string } }).member.id;
+    await linkMember(alice.token, familyId, bobMemberId, bob.token);
+
+    // Bob leaves: his admin row stays but no longer has a login.
+    const left = await call(`/families/${familyId}/leave`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bob.token}` },
+      body: '{}',
+    });
+    expect(left.status).toBe(204);
+
+    expect((await call('/auth/me', delMe(alice.token))).status).toBe(204);
+
+    const db = getDb(env.DB);
+    expect(await db.select().from(families).where(eq(families.id, familyId))).toHaveLength(0);
+  });
+
+  it('deletes a sole-member family and its data with the account', async () => {
+    const alice = await login('erase-solo@example.com');
+    const bob = await login('erase-solo-bob@example.com');
+    const solo = await call('/families', authed(alice.token, { name: 'Erased Fam 2' }));
+    const soloId = ((await solo.json()) as { family: { id: string } }).family.id;
+
+    const shared = await call('/families', authed(alice.token, { name: 'Kept Fam 2' }));
+    const sharedId = ((await shared.json()) as { family: { id: string } }).family.id;
+    const addBob = await call(
+      `/families/${sharedId}/members`,
+      authed(alice.token, { relationName: 'uncle', isCaretaker: true, isAdmin: true }),
+    );
+    const bobMemberId = ((await addBob.json()) as { member: { id: string } }).member.id;
+    await linkMember(alice.token, sharedId, bobMemberId, bob.token);
+
+    expect((await call('/auth/me', delMe(alice.token))).status).toBe(204);
+
+    const db = getDb(env.DB);
+    expect(await db.select().from(families).where(eq(families.id, soloId))).toHaveLength(0);
+    expect(
+      await db.select().from(familyMembers).where(eq(familyMembers.familyId, soloId)),
+    ).toHaveLength(0);
+
+    // The shared family survives, with Alice's role unlinked.
+    expect(await db.select().from(families).where(eq(families.id, sharedId))).toHaveLength(1);
+    const kept = await db
+      .select()
+      .from(familyMembers)
+      .where(eq(familyMembers.familyId, sharedId));
+    expect(kept).toHaveLength(2);
+    expect(kept.filter((m) => m.userId === null)).toHaveLength(1);
+  });
+
+  it('detaches feeds and mirror targets that ran through the deleted user’s calendar account', async () => {
+    const alice = await login('erase-cal-alice@example.com');
+    const bob = await login('erase-cal-bob@example.com');
+    const fam = await call('/families', authed(alice.token, { name: 'Cal Fam' }));
+    const familyId = ((await fam.json()) as { family: { id: string } }).family.id;
+    const addBob = await call(
+      `/families/${familyId}/members`,
+      authed(alice.token, { relationName: 'uncle', isCaretaker: true, isAdmin: true }),
+    );
+    const bobMemberId = ((await addBob.json()) as { member: { id: string } }).member.id;
+    await linkMember(alice.token, familyId, bobMemberId, bob.token);
+
+    const created = await call(
+      '/accounts',
+      authed(alice.token, {
+        kind: 'caldav',
+        name: 'Alice CalDAV',
+        serverUrl: 'https://dav.example.com',
+        username: 'u',
+        password: 'p',
+      }),
+    );
+    const accountId = ((await created.json()) as { account: { id: string } }).account.id;
+
+    const db = getDb(env.DB);
+    const aliceMember = (
+      await db.select().from(familyMembers).where(eq(familyMembers.userId, alice.userId))
+    )[0]!;
+    const feed = (
+      await db
+        .insert(feeds)
+        .values({
+          familyId,
+          kind: 'caldav',
+          externalAccountId: accountId,
+          sourceCalendarId: 'cal-1',
+          mode: 'standard',
+        })
+        .returning()
+    )[0]!;
+    await db.insert(familyMemberFeeds).values({ familyId, feedId: feed.id, familyMemberId: bobMemberId });
+    // Bob keeps a feed of his own that must be untouched.
+    const bobFeed = (
+      await db
+        .insert(feeds)
+        .values({ familyId, kind: 'ics', url: 'https://example.com/b.ics', mode: 'standard' })
+        .returning()
+    )[0]!;
+
+    // Bob's mirror target is drawn from Alice's account, with read-back history.
+    await db.insert(memberCalendars).values({
+      familyId,
+      familyMemberId: bobMemberId,
+      targetExternalAccountId: accountId,
+      targetMethod: 'caldav',
+      targetCalendarId: 'https://dav.example.com/cal/',
+    });
+    const human = (
+      await db
+        .insert(calendarEvents)
+        .values({
+          familyId,
+          familyMemberId: bobMemberId,
+          provenance: 'human',
+          synthKey: 'ext:abc:',
+          dtstart: new Date('2026-07-06T15:00:00Z'),
+          contentHash: 'h',
+        })
+        .returning()
+    )[0]!;
+    await db.insert(eventMirrors).values({
+      familyMemberId: bobMemberId,
+      calendarEventId: human.id,
+      icalUid: `igt-${human.id}`,
+    });
+
+    expect((await call('/auth/me', delMe(alice.token))).status).toBe(204);
+
+    expect(await db.select().from(externalAccounts).where(eq(externalAccounts.id, accountId))).toHaveLength(0);
+    expect(await db.select().from(feeds).where(eq(feeds.id, feed.id))).toHaveLength(0);
+    expect(
+      await db.select().from(familyMemberFeeds).where(eq(familyMemberFeeds.feedId, feed.id)),
+    ).toHaveLength(0);
+    expect(await db.select().from(feeds).where(eq(feeds.id, bobFeed.id))).toHaveLength(1);
+    expect(
+      await db.select().from(memberCalendars).where(eq(memberCalendars.familyMemberId, bobMemberId)),
+    ).toHaveLength(0);
+    expect(
+      await db.select().from(eventMirrors).where(eq(eventMirrors.familyMemberId, bobMemberId)),
+    ).toHaveLength(0);
+    expect(await db.select().from(calendarEvents).where(eq(calendarEvents.id, human.id))).toHaveLength(0);
+
+    // Both members, and the family, remain; Alice's role is unlinked.
+    const members = await db.select().from(familyMembers).where(eq(familyMembers.familyId, familyId));
+    expect(members).toHaveLength(2);
+    expect(members.find((m) => m.id === aliceMember.id)?.userId).toBeNull();
+  });
+
+  it('purges login tokens, invites, and recipient rows for the deleted account’s email', async () => {
+    const email = 'erase-traces@example.com';
+    const alice = await login(email);
+    const db = getDb(env.DB);
+
+    await db.insert(invitesTable).values({
+      type: 'new_family',
+      email,
+      tokenHash: await sha256hex('erase-traces-invite'),
+    });
+    await db
+      .insert(emailRecipients)
+      .values({ email, unsubscribeToken: 'erase-traces-token' });
+    expect(await db.select().from(authTokens).where(eq(authTokens.email, email))).not.toHaveLength(
+      0,
+    );
+
+    expect((await call('/auth/me', delMe(alice.token))).status).toBe(204);
+
+    expect(await db.select().from(authTokens).where(eq(authTokens.email, email))).toHaveLength(0);
+    expect(
+      await db.select().from(invitesTable).where(eq(invitesTable.email, email)),
+    ).toHaveLength(0);
+    expect(
+      await db.select().from(emailRecipients).where(eq(emailRecipients.email, email)),
+    ).toHaveLength(0);
+  });
+
+  it('keeps an unsubscribed recipient row so the opt-out still holds', async () => {
+    const email = 'erase-optout@example.com';
+    const alice = await login(email);
+    const db = getDb(env.DB);
+    await db.insert(emailRecipients).values({
+      email,
+      unsubscribeToken: 'erase-optout-token',
+      unsubscribedAt: new Date(),
+    });
+
+    expect((await call('/auth/me', delMe(alice.token))).status).toBe(204);
+
+    expect(
+      await db.select().from(emailRecipients).where(eq(emailRecipients.email, email)),
+    ).toHaveLength(1);
+  });
+});
+
 describe('leave family', () => {
   function leave(token: string): RequestInit {
     return { method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: '{}' };
@@ -651,7 +874,11 @@ describe('account deletion eligibility', () => {
 
     // No families at all — trivially deletable.
     const before = await call('/auth/me/deletable', deletable(alice.token));
-    expect((await before.json()) as unknown).toEqual({ deletable: true });
+    expect((await before.json()) as unknown).toEqual({
+      deletable: true,
+      deletesFamilies: [],
+      keepsFamilies: [],
+    });
 
     const bob = await login('elig-bob@example.com');
     const fam = await call('/families', authed(alice.token, { name: 'Elig Fam' }));
@@ -665,7 +892,7 @@ describe('account deletion eligibility', () => {
 
     // Sole admin of a family with another member — blocked.
     const blocked = await call('/auth/me/deletable', deletable(alice.token));
-    expect((await blocked.json()) as unknown).toEqual({ deletable: false });
+    expect(((await blocked.json()) as { deletable: boolean }).deletable).toBe(false);
 
     // Promote Bob so Alice is no longer the *sole* admin — she can now leave.
     await call(
@@ -684,7 +911,34 @@ describe('account deletion eligibility', () => {
       body: '{}',
     });
     const after = await call('/auth/me/deletable', deletable(alice.token));
-    expect((await after.json()) as unknown).toEqual({ deletable: true });
+    expect(((await after.json()) as { deletable: boolean }).deletable).toBe(true);
+  });
+
+  it('previews which families the deletion removes and which keep a role', async () => {
+    const alice = await login('plan-alice@example.com');
+    const bob = await login('plan-bob@example.com');
+
+    // Alice alone in one family; shared with Bob (co-admin) in another.
+    const solo = await call('/families', authed(alice.token, { name: 'Solo' }));
+    const soloId = ((await solo.json()) as { family: { id: string } }).family.id;
+    const shared = await call('/families', authed(alice.token, { name: 'Shared' }));
+    const sharedId = ((await shared.json()) as { family: { id: string } }).family.id;
+    const addBob = await call(
+      `/families/${sharedId}/members`,
+      authed(alice.token, { relationName: 'uncle', isCaretaker: true, isAdmin: true }),
+    );
+    const bobMemberId = ((await addBob.json()) as { member: { id: string } }).member.id;
+    await linkMember(alice.token, sharedId, bobMemberId, bob.token);
+
+    const res = await call('/auth/me/deletable', deletable(alice.token));
+    const plan = (await res.json()) as {
+      deletable: boolean;
+      deletesFamilies: { id: string; name: string }[];
+      keepsFamilies: { id: string; name: string }[];
+    };
+    expect(plan.deletable).toBe(true);
+    expect(plan.deletesFamilies).toEqual([{ id: soloId, name: 'Solo' }]);
+    expect(plan.keepsFamilies.map((f) => f.id)).toEqual([sharedId]);
   });
 });
 
@@ -777,18 +1031,25 @@ describe('member-claim invites', () => {
     const uncleId = ((await memberRes.json()) as { member: { id: string } }).member.id;
 
     // Same DB (env.DB), but issue the invite through an env that has a public
-    // origin set — the response should carry the composed `/app/#invite=` link
+    // origin set — the response should carry the composed `/#invite=` link
     // (the token rides in the URL fragment so it never hits Referer/server logs).
-    const ctx = createExecutionContext();
-    const res = await app.fetch(
-      new Request(`https://api.test/families/${familyId}/members/${uncleId}/invite`, authed(alice.token)),
-      { ...env, PUBLIC_ORIGIN: 'https://staging.igt.example' },
-      ctx,
-    );
-    await waitOnExecutionContext(ctx);
-    expect(res.status).toBe(201);
-    const { token, url } = (await res.json()) as { token: string; url: string };
-    expect(url).toBe(`https://staging.igt.example/app/#invite=${token}`);
+    const issue = async (host: string) => {
+      const ctx = createExecutionContext();
+      const res = await app.fetch(
+        new Request(`${host}/families/${familyId}/members/${uncleId}/invite`, authed(alice.token)),
+        { ...env, PUBLIC_ORIGIN: 'https://staging.igt.example' },
+        ctx,
+      );
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(201);
+      return (await res.json()) as { token: string; url: string };
+    };
+    const onApp = await issue('https://staging.igt.example');
+    expect(onApp.url).toBe(`https://staging.igt.example/#invite=${onApp.token}`);
+    // From an older app build (a legacy alias host): stay on that host's
+    // /app/, the only path that build claims for Universal Links.
+    const onLegacy = await issue('https://staging.igt.legacy.example');
+    expect(onLegacy.url).toBe(`https://staging.igt.legacy.example/app/#invite=${onLegacy.token}`);
   });
 
   it('stores only a token hash (never the raw token) and enforces the 48h TTL', async () => {
@@ -956,7 +1217,7 @@ describe('apple-app-site-association (iOS Universal Links)', () => {
     expect(res.status).toBe(404);
   });
 
-  it('serves the configured appIDs matching /app/*', async () => {
+  it('serves the configured appIDs matching every app-host path but the API', async () => {
     const configured = {
       ...env,
       APPLE_APP_ID_PREFIX: 'ABCDE12345.com.kylebjordahl.igt, ABCDE12345.com.kylebjordahl.igt.staging',
@@ -968,17 +1229,35 @@ describe('apple-app-site-association (iOS Universal Links)', () => {
         details: [
           {
             appIDs: ['ABCDE12345.com.kylebjordahl.igt', 'ABCDE12345.com.kylebjordahl.igt.staging'],
-            components: [{ '/': '/app/*', comment: 'invite + web app' }],
+            components: [
+              { '/': '/api', exclude: true, comment: 'API + emailed links' },
+              { '/': '/api/*', exclude: true, comment: 'API + emailed links' },
+              { '/': '/legal/*', exclude: true, comment: 'redirects to the site' },
+              { '/': '/*', comment: 'invite + web app' },
+            ],
           },
         ],
       },
     });
   });
 
-  it('reaches the app (not the /app redirect) at the apex when ASSETS is bound', async () => {
+  it('keeps the old /app/* match on a legacy host', async () => {
+    const legacy = {
+      ...env,
+      APPLE_APP_ID_PREFIX: 'ABCDE12345.com.kylebjordahl.igt',
+      PUBLIC_ORIGIN: 'https://app.igt.example',
+    };
+    const res = await fetchWith('/.well-known/apple-app-site-association', legacy);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { applinks: { details: { components: unknown }[] } };
+    expect(body.applinks.details[0]!.components).toEqual([
+      { '/': '/app/*', comment: 'invite + web app (legacy host)' },
+    ]);
+  });
+
+  it('reaches the app (not the web client) at the root when ASSETS is bound', async () => {
     // With an ASSETS binding present the single-origin handler kicks in; the
-    // apex .well-known path must route to the API, not the bare-domain → /app/
-    // redirect. A stub ASSETS Fetcher stands in for the deployed web client.
+    // root .well-known path must route to the API, not the web client. A stub ASSETS Fetcher stands in for the deployed web client.
     const singleOrigin = {
       ...env,
       APPLE_APP_ID_PREFIX: 'ABCDE12345.com.kylebjordahl.igt',
@@ -991,7 +1270,7 @@ describe('apple-app-site-association (iOS Universal Links)', () => {
       ctx,
     );
     await waitOnExecutionContext(ctx);
-    expect(res.status).toBe(200); // 302 would mean it fell through to the redirect
+    expect(res.status).toBe(200); // 404 would mean it fell through to the assets stub
     expect((await res.json()) as { applinks: unknown }).toHaveProperty('applinks');
   });
 });

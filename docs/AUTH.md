@@ -1,6 +1,6 @@
 # Authentication
 
-Three login methods feed the same session model (a `sessions` row → bearer
+Three login methods (plus a CI-only probe path, see [Probe auth](#probe-auth-github-actions-oidc)) feed the same session model (a `sessions` row → bearer
 token): magic link, Sign in with Apple, and Sign in with Google.
 
 ## Linking login methods (one user, many identities)
@@ -38,10 +38,36 @@ pattern.
 
 `DELETE /auth/me` deletes the signed-in user (`services/auth.ts`'s
 `deleteUserAccount`). FK cascades drop their `sessions`, `identities`, and
-`external_accounts`; each `family_members` row they held is kept but unlinked
-(`userId` → `null`) rather than removed — the person stays in the family, just
-loses login capability, same outcome as `handleAppleAccountEvent`'s
-server-to-server `account-delete` case.
+`external_accounts`. What happens to each family they belonged to
+(`services/families.ts`'s `planAccountFamilies`) depends on whether anyone else
+can still log in to it:
+
+- **Someone else has a login** — the `family_members` row they held is kept but
+  unlinked (`userId` → `null`) rather than removed: the person stays on the
+  roster, just loses login capability.
+- **No one else has a login** (they were the only member, or every other member
+  has been unlinked) — the family is deleted with the account, cascading its
+  feeds, events, tasks, and family-owned secrets. Otherwise it would be data
+  nobody can reach, manage, or delete.
+
+The same happens for the server-to-server `account-delete` case
+(`handleAppleAccountEvent`). Families are deleted before the user row, so a
+crash midway leaves a still-retryable account rather than a stranded family.
+
+Anything in a surviving family wired to the user's calendar accounts is removed
+too (`removeAccountAttachments`): feeds read through those accounts (cascading
+their member links, rules, source events, and synthesized events), and member
+mirror targets drawn from them, with their mirror bookkeeping and read-back
+(`human`) events. The member's unified calendar stays, DB-only. Copies we
+already wrote into the user's own calendar are not cancelled (the credentials
+go with the account).
+
+The account's login emails (magic-link identities, plus a `username` that is an
+address) are also purged from `auth_tokens`, `invites.email`, and
+`email_recipients`. A recipient row is kept if the address has unsubscribed (it
+is the suppression record) or a surviving email output still targets it.
+Known gap: `event_mirrors` has no FK, so remote calendar copies for a deleted
+family are not cancelled (same as `DELETE /families/:familyId`).
 
 Blocked with `409 last_admin` if the user is the sole admin of a family that
 still has other members — deleting the account would leave that family with no
@@ -52,8 +78,11 @@ delete the family outright (`DELETE /families/:familyId`, admin-only —
 cascades the whole family away), before deleting their own account.
 
 `GET /auth/me/deletable` reports whether the signed-in user is currently free
-to delete their account (`{ deletable: boolean }`), backed by the same guard
-(`services/auth.ts`'s `accountDeletionBlocked`). The client checks this before
+to delete their account, backed by the same guard (`services/auth.ts`'s
+`accountDeletionBlocked`), plus what deletion would do to each family:
+`{ deletable, deletesFamilies: [{id, name}], keepsFamilies: [{id, name,
+relationName}] }`. The delete-account sheet lists both so the user sees which
+families go and which keep their role. The client checks this before
 opening the delete-account speedbump so a block reads as the sheet's own
 message ("Before you can delete your account, you must either leave or delete
 all the families you are involved in.") instead of a toast raised after a
@@ -183,7 +212,7 @@ Web client below):
    for the web redirect flow *and* to redeem native's `serverAuthCode` (see
    below):
    - Add the **Authorized redirect URI** `<PUBLIC_ORIGIN>/api/auth/google/callback`
-     (e.g. `https://staging.igt.kylebjordahl.com/api/auth/google/callback`).
+     (e.g. `https://app.staging.igt.fyi/api/auth/google/callback`).
 2. **iOS** client, one per flavor (native login needs its own client — a Web
    client can't be used as the native `aud`):
    - `Create Credentials → OAuth client ID → iOS`, Bundle ID
@@ -193,19 +222,33 @@ Web client below):
      (`com.googleusercontent.apps.…`, on the credential's detail page) for the
      Flutter config below.
 3. Enable the **Google Calendar API** and add the `openid`, `email`, `profile`,
-   `.../auth/calendar.events`, and `.../auth/calendar.readonly` scopes to the
-   consent screen (shared by both client types — no per-client scope config).
-   If the consent screen is still in "Testing" publish status, add your test
-   Google accounts as test users.
+   `.../auth/calendar.events`, `.../auth/calendar.readonly`, and
+   `.../auth/calendar.freebusy` scopes to the consent screen (shared by both
+   client types — no per-client scope config). If the consent screen is still
+   in "Testing" publish status, add your test Google accounts as test users.
+4. On the consent screen's **branding** page, set the app links to the pages
+   this Worker serves publicly (no session) on the site host, and list the
+   apex domain (`igt.fyi`, verified in Google Search Console) as an authorized
+   domain:
+   - Application home page: `<SITE_ORIGIN>/` (`lib/home.ts`)
+   - Privacy policy: `<SITE_ORIGIN>/legal/privacy`
+   - Terms of service: `<SITE_ORIGIN>/legal/terms`
+
+   Keep `kylebjordahl.com` listed and its redirect URIs registered while
+   anything could still start a flow there.
+
+   Their text is `apps/api/legal/*.md` (see `apps/api/legal/README.md`).
+   Publishing the app out of "Testing" sends it through Google's verification,
+   which reviews those pages.
 
 **This API:**
 ```bash
 cd apps/api
 #   GOOGLE_OAUTH_CLIENT_ID  = <the Web client id>   (var in wrangler.jsonc per env)
 pnpm wrangler secret put GOOGLE_OAUTH_CLIENT_SECRET --env staging
-#   PUBLIC_ORIGIN           = https://staging.igt.kylebjordahl.com
+#   PUBLIC_ORIGIN           = https://app.staging.igt.fyi
 #   → derived redirect URI to register in the Cloud Console:
-#     https://staging.igt.kylebjordahl.com/api/auth/google/callback
+#     https://app.staging.igt.fyi/api/auth/google/callback
 #   GOOGLE_NATIVE_CLIENT_IDS = <this env's iOS client id AND its Web client id,
 #     comma-separated>  (var in wrangler.jsonc per env — see the native app ids
 #     table below). Both, because the two platforms mint against different
@@ -290,7 +333,7 @@ The **Return URL** — the value you asked about — is this API's own callback:
 <PUBLIC_ORIGIN>/api/auth/apple/callback
 ```
 
-(e.g. `https://staging.igt.kylebjordahl.com/api/auth/apple/callback`). Register
+(e.g. `https://app.staging.igt.fyi/api/auth/apple/callback`). Register
 this exact URL on the web **Services ID**. It's derived from the `PUBLIC_ORIGIN`
 env var (below) — you don't configure the Return URL separately. The flow:
 
@@ -307,10 +350,10 @@ env var (below) — you don't configure the Return URL separately. The flow:
    cookie rides along on this cross-site POST.
 3. The callback checks `state` against the cookie (login-CSRF guard), verifies the
    `id_token` (incl. the round-tripped `nonce`), issues a session, and
-   302-redirects the browser to **`/app/#session=<token>`**. The token is in the
+   302-redirects the browser to **`/#session=<token>`** on `PUBLIC_ORIGIN`. The token is in the
    URL **fragment** (never sent to a server / logged); the Flutter SPA reads it on
    load (`lib/util/web_auth.dart`), stores it, and strips the fragment.
-   Failures redirect to `/app/#auth_error=<code>` instead.
+   Failures redirect to `/#auth_error=<code>` instead.
 
 The Return URL isn't its own config value — it's derived from **`PUBLIC_ORIGIN`**
 (the public scheme+host this deployment is served on) as
@@ -338,10 +381,10 @@ cd apps/api
 echo "com.yourco.caretaker,com.yourco.caretaker.web" \
   | pnpm wrangler secret put APPLE_CLIENT_IDS --env staging
 # Web redirect flow (edit these in wrangler.jsonc per env):
-#   PUBLIC_ORIGIN       = https://staging.igt.kylebjordahl.com
+#   PUBLIC_ORIGIN       = https://app.staging.igt.fyi
 #   APPLE_WEB_CLIENT_ID = com.yourco.caretaker.web   # must also be in APPLE_CLIENT_IDS
 #   → derived Return URL to register at Apple:
-#     https://staging.igt.kylebjordahl.com/api/auth/apple/callback
+#     https://app.staging.igt.fyi/api/auth/apple/callback
 ```
 
 **Flutter client (not yet wired):**
@@ -502,7 +545,11 @@ uses a small server-side bounce instead of a manual copy/paste:
 - **Google Cloud Console**: add `<PUBLIC_ORIGIN>/api/auth/google/native-callback`
   as an additional **Authorized redirect URI** on the Web client, for both
   staging and production (alongside the Sign-in-with-Google callback already
-  registered there).
+  registered there). The app builds this URI from its compiled-in
+  `API_BASE_URL`, so builds from before the move to `igt.fyi` still send
+  `https://igt.kylebjordahl.com/api/auth/google/native-callback` (staging:
+  `https://staging.igt.kylebjordahl.com/…`). Keep those registered, next to the
+  `app.igt.fyi` ones, for as long as such builds are in use.
 - **This API**: set `GOOGLE_NATIVE_OAUTH_CALLBACK_SCHEME` per env (a plain var
   in `wrangler.jsonc`) to the custom scheme registered in that flavor's
   `Info.plist`/xcconfig and Android manifest (see below). Unset ⇒
@@ -525,6 +572,130 @@ uses a small server-side bounce instead of a manual copy/paste:
   Keep all of those plus `wrangler.jsonc` in sync per flavor. A mismatch has no
   error path: the Worker redirects to a scheme nothing is listening for, and
   the user is left on a blank browser sheet.
+
+## Ops access
+
+The cross-tenant `/ops` dashboard has no password. `middleware/ops-auth.ts`
+accepts exactly two kinds of caller:
+
+- **Humans**: an ordinary app session, from the `igt_session` cookie (the web
+  app is same-origin, so the dashboard's `fetch` calls carry it) or
+  `Authorization: Bearer <session token>`, resolved by the same
+  `getUserBySessionToken` as `authMiddleware`. The user's `users.id` must be in
+  the non-secret var `OPS_OPERATOR_USER_IDS` (comma-separated; empty ⇒ no human
+  access). No credentials ⇒ 401; signed in but not listed ⇒ 403. A browser
+  opening `/ops/` (Accept: text/html) gets a short page linking to the app
+  instead of a prompt.
+- **CI probes**: a GitHub OIDC bearer (next section).
+
+A bearer is routed by shape: three dot-separated base64url segments ⇒ OIDC
+only; anything else (session tokens are hex, `randomToken`) ⇒ session only.
+Neither path falls back to the other, and when a bearer is present the cookie
+is ignored. Owner setup: `docs/DEPLOYMENT.md` (OPS_OPERATOR_USER_IDS).
+
+## Probe auth (GitHub Actions OIDC)
+
+CI probes (the post-deploy smoke suite, the production health check, the
+canary gate) authenticate with a short-lived **GitHub Actions OIDC token**
+instead of a shared secret. No private key or password for this exists
+anywhere; the Worker holds only a non-secret trust policy.
+
+The workflow requests a token with `permissions: id-token: write` and the
+audience `igt-smoke-<env>`. The Worker (`lib/github-oidc.ts`) accepts it in
+two places, and nowhere else:
+
+1. `Authorization: Bearer <jwt>` on `/ops/*`, as an alternative to an operator
+   session (see "Ops access" below; `middleware/ops-auth.ts`). A JWT-shaped
+   Bearer that fails verification never falls back to the session path.
+2. `POST /api/auth/smoke-session` (Bearer jwt) returns an ordinary session for
+   the single user in `SMOKE_USER_ID`, valid 15 minutes. `SMOKE_USER_ID` empty
+   => 404. Any verification failure => a bare `401 {"error":"unauthorized"}`;
+   the reason is logged, never returned. Each call logs one JSON line
+   (`event: "smoke_session"`, `outcome: "issued" | "denied"`).
+
+### What is verified
+
+RS256 only (any other `alg`, including `none` and `HS*`, is rejected before a
+key is looked up). The signing key is picked by `kid` from
+`https://token.actions.githubusercontent.com/.well-known/jwks`, cached in
+memory and the Cache API for 1 hour. An unknown `kid` refetches the JWKS, but
+network fetches are throttled to one per minute per isolate. Then, all of:
+
+| Claim | Must equal (var) |
+|---|---|
+| `iss` | `https://token.actions.githubusercontent.com` |
+| `aud` | `GITHUB_OIDC_AUDIENCE` (`igt-smoke-staging` / `igt-smoke-production`) |
+| `exp`, `iat`, `nbf` | present/valid, 60 s clock skew |
+| `repository_id` | `GITHUB_OIDC_REPOSITORY_ID` (`1283609185`; the id, not the name, so a renamed or recreated repo can't inherit trust) |
+| `environment` | `GITHUB_OIDC_ENVIRONMENT` (`smoke-staging` / `smoke-production`: dedicated, reviewer-free GitHub Environments used only by probe jobs) |
+| `job_workflow_ref` | one of `GITHUB_OIDC_WORKFLOW_REFS` |
+
+All four `GITHUB_OIDC_*` vars must be non-empty or OIDC auth is **disabled**
+(fail closed); so is an empty `GITHUB_OIDC_WORKFLOW_REFS` after malformed
+entries are dropped.
+
+### The `job_workflow_ref` rule
+
+`job_workflow_ref` is `owner/repo/.github/workflows/<file>@<ref>` and names
+the workflow file that *contains the running job*. For a reusable workflow
+that is the **called** file, not the caller, and `<ref>` is the ref that file
+was loaded at: `refs/heads/main` for branch-triggered runs, `refs/tags/v1.2.3`
+for a production deploy triggered by a release tag.
+
+`GITHUB_OIDC_WORKFLOW_REFS` is a comma-separated list of entries in exactly
+that shape. Matching is exact string equality, except that an entry may end in
+a single `*` **in the ref part only**, meaning a prefix match (`...@refs/tags/v*`).
+An entry with a `*` anywhere else (or no `@ref`) is ignored, so a typo narrows
+trust rather than widening it. Policy is least-privilege per environment,
+matching how the workflows actually run:
+
+- **staging**: `deploy.yml@refs/heads/main` and `deploy-staging.yml@refs/heads/main`
+  (the staging deploy runs from `deploy-staging.yml` on main and calls
+  `deploy.yml`). Nothing else: no tags, no production workflows.
+- **production**: `deploy.yml@refs/tags/v*` and `deploy-production.yml@refs/tags/v*`
+  (a release deploy runs from a release tag), plus `prod-check.yml@refs/heads/main`
+  (the scheduled check) and `prod-check.yml@refs/tags/v*` (the check called by
+  the production deploy). The deploy workflows are not trusted from main, and
+  `deploy-staging.yml` is not trusted at all.
+
+If a new workflow needs probe access, add its file and ref here.
+
+### Threat model
+
+- **A fork or another repo**: fails `repository_id` and the repo path inside
+  `job_workflow_ref`.
+- **A pull request or other branch in this repo**: its `job_workflow_ref`
+  carries a different ref, and `environment` requires a job that was allowed to
+  enter the protected GitHub Environment. Run the probe jobs only in that
+  Environment (`smoke-staging` / `smoke-production`), and keep its deployment
+  rules limited to `main` (plus `v*` tags for `smoke-production`).
+- **A stolen token**: it is only valid for the audience of one env (a staging
+  token is useless on production), for minutes, and grants only what the two
+  endpoints above allow. Smoke-session authority is one synthetic account;
+  keep that account low-value (a throwaway family with no real calendar
+  credentials).
+- **Anyone with write access to the repo** can push a `v*` tag or edit
+  `main`, and so can run an allowed workflow. OIDC doesn't change that trust
+  boundary; the Environment's protection rules are the control on it.
+- **Forged or downgraded tokens** (`alg: none`, HS256 with the public key as
+  secret, unknown `kid`): rejected by the RS256-only check and the JWKS
+  lookup. An attacker spamming unknown `kid`s cannot cause more than one JWKS
+  fetch a minute per isolate.
+- **JWKS outage**: fails closed. Already-cached keys keep working for up to an
+  hour.
+
+### Rotating trust
+
+- **GitHub rotates its signing keys**: nothing to do; keys are selected by
+  `kid` and refetched when an unknown one appears.
+- **Change which workflows/refs are trusted**: edit
+  `GITHUB_OIDC_WORKFLOW_REFS` in `apps/api/wrangler.jsonc` and deploy.
+- **Revoke probe access immediately**: set `SMOKE_USER_ID` to `""` (disables
+  the session endpoint) and/or blank any `GITHUB_OIDC_*` var (disables OIDC
+  everywhere), then deploy. Sessions already minted expire within 15 minutes;
+  delete the smoke user's `sessions` rows to cut them sooner.
+- **Rename/recreate the repo**: update `GITHUB_OIDC_REPOSITORY_ID` and the
+  repo path in the workflow refs.
 
 ## Onboarding a caretaker
 Add caretakers with the **invite/share-link** flow (see the Family tab): an
@@ -594,7 +765,7 @@ The iOS app declares the domains in `ios/Runner/Runner.entitlements`
 
 1. Set `APPLE_APP_ID_PREFIX` per env (your 10-char Apple **Team ID** +
    bundle id). Verify it's live:
-   `curl https://staging.igt.kylebjordahl.com/.well-known/apple-app-site-association`.
+   `curl https://app.staging.igt.fyi/.well-known/apple-app-site-association`.
 2. Enable the **Associated Domains** capability on each App ID in the Apple
    Developer portal, and regenerate provisioning profiles so the entitlement
    ships in the build.

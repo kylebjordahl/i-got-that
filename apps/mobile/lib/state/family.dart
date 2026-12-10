@@ -265,10 +265,46 @@ final conflictsProvider = FutureProvider<List<Conflict>>((ref) async {
   return rows.map((e) => Conflict.fromJson(e as Map<String, dynamic>)).toList();
 });
 
-/// Overrides currently in effect for one member — resolved conflicts, i.e.
-/// events that have been split/masked around a higher-priority one. Backs the
-/// review-and-revert list on the member detail screen.
-final memberOverridesProvider = FutureProvider.family<List<Conflict>, String>((
+/// "Email school" notices still to send — resolved school-day conflicts on a
+/// link with recipients, not yet emailed for their current times, whose school
+/// day hasn't ended. Empty for anyone who isn't a caretaker (they can't send).
+final absenceNoticesProvider = FutureProvider<List<AbsenceNotice>>((ref) async {
+  final me = await ref.watch(currentMemberProvider.future);
+  if (me == null || !me.isCaretaker) return const [];
+  final api = ref.watch(apiClientProvider);
+  final familyId = await ref.watch(familyProvider.future);
+  return api.listAbsenceNotices(familyId);
+});
+
+/// The notice an event leads to (the appointment, the school day or one of its
+/// trimmed segments), or null when it has none — which is also what a
+/// non-caretaker gets, so the button simply never appears for them.
+final absenceNoticeProvider = FutureProvider.family<AbsenceNotice?, String>((
+  ref,
+  eventId,
+) async {
+  final me = await ref.watch(currentMemberProvider.future);
+  if (me == null || !me.isCaretaker) return null;
+  final api = ref.watch(apiClientProvider);
+  final familyId = await ref.watch(familyProvider.future);
+  return api.getAbsenceNotice(familyId, eventId);
+});
+
+/// A link's "Email school" recipients and templates (admin-only on the server).
+final absenceNoticeSettingsProvider =
+    FutureProvider.family<
+      AbsenceNoticeSettings,
+      ({String feedId, String linkId})
+    >((ref, key) async {
+      final api = ref.watch(apiClientProvider);
+      final familyId = await ref.watch(familyProvider.future);
+      return api.getAbsenceNoticeSettings(familyId, key.feedId, key.linkId);
+    });
+
+/// Every conflict on one member's calendar however it was handled — pending,
+/// split (resolved) or ignored (dismissed). Backs the review-and-revisit list
+/// on the member detail screen.
+final memberConflictsProvider = FutureProvider.family<List<Conflict>, String>((
   ref,
   memberId,
 ) async {
@@ -276,7 +312,7 @@ final memberOverridesProvider = FutureProvider.family<List<Conflict>, String>((
   final familyId = await ref.watch(familyProvider.future);
   final rows = await api.listConflicts(
     familyId,
-    status: 'resolved',
+    status: 'all',
     memberId: memberId,
   );
   return rows.map((e) => Conflict.fromJson(e as Map<String, dynamic>)).toList();
@@ -304,12 +340,43 @@ final taskRulesProvider = FutureProvider.family<TaskRuleSet, String>((
   return TaskRuleSet.fromJson(await api.getTaskRules(familyId, memberId));
 });
 
+/// What one task rule catches — every event its matcher hits in the past and
+/// next 30 days, and how the member's pipeline resolves each.
+final taskRuleMatchesProvider = FutureProvider.autoDispose
+    .family<List<TaskRuleMatch>, ({String memberId, String ruleId})>((
+      ref,
+      key,
+    ) async {
+      final api = ref.watch(apiClientProvider);
+      final familyId = await ref.watch(familyProvider.future);
+      final res = await api.getTaskRuleMatches(
+        familyId,
+        key.memberId,
+        key.ruleId,
+      );
+      return ((res['matches'] as List?) ?? const [])
+          .map((m) => TaskRuleMatch.fromJson(m as Map<String, dynamic>))
+          .toList();
+    });
+
 /// The family's auto-assignment pipeline (issue #24).
 final assignmentRulesProvider = FutureProvider<AssignmentRuleSet>((ref) async {
   final api = ref.watch(apiClientProvider);
   final familyId = await ref.watch(familyProvider.future);
   return AssignmentRuleSet.fromJson(await api.getAssignmentRules(familyId));
 });
+
+/// The tasks one assignment rule's filters match in the past and next 30 days,
+/// and how the family's pipeline resolves each one's owner.
+final assignmentRuleMatchesProvider = FutureProvider.autoDispose
+    .family<List<AssignmentRuleMatch>, String>((ref, ruleId) async {
+      final api = ref.watch(apiClientProvider);
+      final familyId = await ref.watch(familyProvider.future);
+      final res = await api.getAssignmentRuleMatches(familyId, ruleId);
+      return ((res['matches'] as List?) ?? const [])
+          .map((m) => AssignmentRuleMatch.fromJson(m as Map<String, dynamic>))
+          .toList();
+    });
 
 /// A member's unified-calendar target config (null ⇒ DB-only calendar).
 final memberCalendarProvider =
@@ -367,10 +434,13 @@ final loginIdentitiesProvider = FutureProvider<List<LoginIdentity>>((
 });
 
 /// Whether the signed-in user is currently free to delete their account (not
-/// the sole admin of any family with other members). Backed by the server —
-/// unlike [currentMemberProvider], it needs every family's full member list,
-/// not just the caller's own row in each.
-final accountDeletableProvider = FutureProvider<bool>((ref) async {
+/// the sole admin of any family with other members) and what it would do to
+/// each of their families. Backed by the server — unlike
+/// [currentMemberProvider], it needs every family's full member list, not just
+/// the caller's own row in each.
+final accountDeletionPlanProvider = FutureProvider<AccountDeletionPlan>((
+  ref,
+) async {
   final api = ref.watch(apiClientProvider);
-  return api.accountDeletable();
+  return api.accountDeletionPlan();
 });

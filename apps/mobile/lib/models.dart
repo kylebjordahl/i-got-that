@@ -85,6 +85,7 @@ class ExternalAccount {
     required this.name,
     this.serverUrl,
     this.username,
+    this.authFailedAt,
   });
 
   final String id;
@@ -92,6 +93,14 @@ class ExternalAccount {
   final String name;
   final String? serverUrl;
   final String? username;
+
+  /// When a sync through this account started failing in a way only
+  /// reconnecting fixes (an expired/revoked grant, a missing permission).
+  /// Null while it's healthy.
+  final DateTime? authFailedAt;
+
+  /// The account needs its owner to sign in to it again.
+  bool get needsReconnect => authFailedAt != null;
 
   String get kindLabel => switch (kind) {
     'google' => 'Google',
@@ -108,6 +117,7 @@ class ExternalAccount {
     name: j['name'] as String,
     serverUrl: j['serverUrl'] as String?,
     username: j['username'] as String?,
+    authFailedAt: DateTime.tryParse(j['authFailedAt'] as String? ?? ''),
   );
 }
 
@@ -170,6 +180,48 @@ class AccountUsage {
         .map((e) => AccountUsageTarget.fromJson(e as Map<String, dynamic>))
         .toList(),
   );
+}
+
+/// A family named in an [AccountDeletionPlan]. [relationName] is the user's
+/// own role there (only sent for families that survive).
+class PlannedFamily {
+  PlannedFamily({required this.id, required this.name, this.relationName});
+
+  final String id;
+  final String name;
+  final String? relationName;
+
+  factory PlannedFamily.fromJson(Map<String, dynamic> j) => PlannedFamily(
+    id: j['id'] as String,
+    name: j['name'] as String,
+    relationName: j['relationName'] as String?,
+  );
+}
+
+/// What deleting the signed-in account would do: whether it is allowed, which
+/// families are deleted along with it (nobody else can log in to them), and
+/// which survive with the user's member row kept but unlinked.
+class AccountDeletionPlan {
+  AccountDeletionPlan({
+    required this.deletable,
+    this.deletesFamilies = const [],
+    this.keepsFamilies = const [],
+  });
+
+  final bool deletable;
+  final List<PlannedFamily> deletesFamilies;
+  final List<PlannedFamily> keepsFamilies;
+
+  factory AccountDeletionPlan.fromJson(Map<String, dynamic> j) =>
+      AccountDeletionPlan(
+        deletable: j['deletable'] as bool,
+        deletesFamilies: _plannedFamilies(j['deletesFamilies']),
+        keepsFamilies: _plannedFamilies(j['keepsFamilies']),
+      );
+
+  static List<PlannedFamily> _plannedFamilies(Object? v) => (v as List? ?? [])
+      .map((e) => PlannedFamily.fromJson(e as Map<String, dynamic>))
+      .toList();
 }
 
 /// A login method threaded to the current user (Sign in with Apple, or a
@@ -566,6 +618,13 @@ String matcherSummary(String matchField, String matchOp, String? matchValue) {
   };
 }
 
+/// What a task-rule result makes an event generate, as the rule editor says it.
+String taskResultLabel(String resultType) => switch (resultType) {
+  'transition' => 'Drop-off & pickup',
+  'none' => 'No tasks',
+  _ => 'Attendance',
+};
+
 /// One rule of a member's task-rule pipeline (6k/6n): what tasks an event makes.
 class TaskRule {
   TaskRule({
@@ -588,12 +647,15 @@ class TaskRule {
   final String matchField;
   final String matchOp;
   final String? matchValue;
-  final String resultType; // 'transition' | 'attendance'
+  final String resultType; // 'transition' | 'attendance' | 'none'
   final int? dropoffWindowMin;
   final int? pickupWindowMin;
 
   bool get isTransition => resultType == 'transition';
-  String get resultLabel => isTransition ? 'Drop-off & pickup' : 'Attendance';
+
+  /// A rule that ignores the event: it stays on the calendar with no tasks.
+  bool get isNone => resultType == 'none';
+  String get resultLabel => taskResultLabel(resultType);
   String get scopeLabel =>
       scope == 'all_calendars' ? 'All calendars' : 'This calendar';
 
@@ -611,6 +673,139 @@ class TaskRule {
     dropoffWindowMin: j['dropoffWindowMin'] as int?,
     pickupWindowMin: j['pickupWindowMin'] as int?,
   );
+}
+
+/// One event a task rule's matcher catches (its match list or an editor
+/// preview), and how the member's pipeline resolves it.
+class TaskRuleMatch {
+  TaskRuleMatch({
+    required this.eventId,
+    required this.start,
+    required this.allDay,
+    required this.status,
+    required this.resultType,
+    required this.converted,
+    this.end,
+    this.summary,
+    this.linkId,
+    this.decidedByRuleId,
+    this.tasks,
+  });
+
+  final String eventId;
+  final DateTime start;
+  final DateTime? end;
+  final bool allDay;
+  final String? summary;
+  final String? linkId; // null = the member's unified/direct calendar
+
+  /// 'applies' (this rule decides it), 'shadowed' (an earlier rule does) or
+  /// 'omitted' (excepted from this rule, so it falls through).
+  final String status;
+
+  /// The rule that actually decides the event; null ⇒ its calendar's default.
+  final String? decidedByRuleId;
+
+  /// What the event generates: 'transition' | 'attendance' | 'none'.
+  final String resultType;
+
+  /// Its tasks were converted by hand, so no rule changes them.
+  final bool converted;
+
+  /// The event's current tasks (null in an editor preview).
+  final List<TaskItem>? tasks;
+
+  bool get applies => status == 'applies';
+  bool get shadowed => status == 'shadowed';
+  bool get omitted => status == 'omitted';
+  String get displaySummary => summary ?? 'Event';
+
+  factory TaskRuleMatch.fromJson(Map<String, dynamic> j) {
+    final e = j['event'] as Map<String, dynamic>;
+    final allDay = e['allDay'] as bool? ?? false;
+    return TaskRuleMatch(
+      eventId: e['id'] as String,
+      allDay: allDay,
+      start: allDay
+          ? parseAllDayDate(e['dtstart'])
+          : parseTimestamp(e['dtstart']),
+      end: e['dtend'] == null
+          ? null
+          : (allDay ? parseAllDayDate(e['dtend']) : parseTimestamp(e['dtend'])),
+      summary: e['summary'] as String?,
+      linkId: e['linkId'] as String?,
+      status: j['status'] as String,
+      decidedByRuleId: j['decidedByRuleId'] as String?,
+      resultType: j['resultType'] as String,
+      converted: j['converted'] as bool? ?? false,
+      tasks: (j['tasks'] as List?)
+          ?.map((t) => TaskItem.fromJson(t as Map<String, dynamic>))
+          .toList(),
+    );
+  }
+}
+
+/// One task an assignment rule's filters match (its match list or an editor
+/// preview), and how the family's pipeline resolves its owner.
+class AssignmentRuleMatch {
+  AssignmentRuleMatch({
+    required this.task,
+    required this.eventId,
+    required this.aboutMemberId,
+    required this.start,
+    required this.allDay,
+    required this.status,
+    this.end,
+    this.summary,
+    this.linkId,
+    this.decidedByRuleId,
+  });
+
+  final TaskItem task;
+  final String eventId;
+
+  /// Whose calendar the event is on (the child the task is about).
+  final String aboutMemberId;
+  final DateTime start;
+  final DateTime? end;
+  final bool allDay;
+  final String? summary;
+  final String? linkId;
+
+  /// 'applies' (this rule claims it), 'shadowed' (an earlier rule does),
+  /// 'omitted' (excepted from this rule), 'held' (a person took it in hand,
+  /// so no rule touches it) or 'owner_unavailable' (this rule matches first
+  /// but its owner is no longer a caretaker, so nobody claims it).
+  final String status;
+
+  /// The rule that claims the task; null ⇒ none does, or a person holds it.
+  final String? decidedByRuleId;
+
+  bool get applies => status == 'applies';
+  bool get omitted => status == 'omitted';
+  bool get held => status == 'held';
+  String get displaySummary => summary ?? 'Event';
+
+  factory AssignmentRuleMatch.fromJson(Map<String, dynamic> j) {
+    final e = j['event'] as Map<String, dynamic>;
+    final allDay = e['allDay'] as bool? ?? false;
+    return AssignmentRuleMatch(
+      task: TaskItem.fromJson(j['task'] as Map<String, dynamic>),
+      eventId: e['id'] as String,
+      aboutMemberId: e['familyMemberId'] as String,
+      allDay: allDay,
+      start: allDay
+          ? parseAllDayDate(e['dtstart'])
+          : parseTimestamp(e['dtstart']),
+      end: e['dtend'] == null
+          ? null
+          : (allDay ? parseAllDayDate(e['dtend']) : parseTimestamp(e['dtend'])),
+      summary: e['summary'] as String?,
+      linkId: e['linkId'] as String?,
+      status: j['status'] as String,
+      decidedByRuleId: j['decidedByRuleId'] as String?,
+    );
+  }
 }
 
 /// A family auto-assignment rule (issue #24): when a generated task matches, it
@@ -779,12 +974,14 @@ class CalendarEventItem {
     required this.start,
     required this.allDay,
     this.end,
+    this.linkId,
     this.summary,
     this.description,
     this.location,
     this.travelTimeOverrideMin,
     this.taskId,
     this.taskIneligibleReason,
+    this.baselineDay,
   });
 
   final String id;
@@ -795,6 +992,10 @@ class CalendarEventItem {
   final DateTime start;
   final DateTime? end;
   final bool allDay;
+
+  /// The source calendar (feed link) the event came from; null ⇒ the member's
+  /// own unified/direct calendar. Task rules are scoped by it.
+  final String? linkId;
   final String? summary;
   final String? description;
   final String? location;
@@ -808,10 +1009,17 @@ class CalendarEventItem {
   final String? taskId;
 
   /// Why this event can't carry claimable tasks at all — 'paused' (the member's
-  /// task generation is off), 'busy_calendar' (a free/busy firewall block) or
-  /// 'claimed' (it *is* a claim). Null ⇒ eligible, so having no tasks is a
-  /// dismissal or a stale build, which [ApiClient.rebuildEventTasks] undoes.
+  /// task generation is off), 'busy_calendar' (a free/busy firewall block),
+  /// 'claimed' (it *is* a claim) or 'skipped_by_rule' (a "No tasks" task rule
+  /// matches it). Null ⇒ eligible, so having no tasks is a dismissal or a stale
+  /// build, which [ApiClient.rebuildEventTasks] undoes.
   final String? taskIneligibleReason;
+
+  /// Set when this event is an upcoming baseline day (a school feed's normal
+  /// day), or a segment cut from one: its hours can be changed for that date
+  /// alone ([ApiClient.setBaselineDayHours]). Null for anything else, and for
+  /// days already past.
+  final BaselineDay? baselineDay;
 
   bool get isClaimedTask => provenance == 'claimed_task';
   bool get isHuman => provenance == 'human';
@@ -858,14 +1066,47 @@ class CalendarEventItem {
       end: j['dtend'] == null
           ? null
           : (allDay ? parseAllDayDate(j['dtend']) : parseTimestamp(j['dtend'])),
+      linkId: j['linkId'] as String?,
       summary: j['summary'] as String?,
       description: j['description'] as String?,
       location: j['location'] as String?,
       travelTimeOverrideMin: j['travelTimeOverrideMin'] as int?,
       taskId: j['taskId'] as String?,
       taskIneligibleReason: j['taskIneligibleReason'] as String?,
+      baselineDay: j['baselineDay'] is Map<String, dynamic>
+          ? BaselineDay.fromJson(j['baselineDay'] as Map<String, dynamic>)
+          : null,
     );
   }
+}
+
+/// The baseline day a calendar event is (see [CalendarEventItem.baselineDay]).
+///
+/// [dayStart] / [dayEnd] are the day's hours as they stand, as `"HH:MM"` wall
+/// clock in the *feed's* timezone — the form the API takes back — so editing
+/// them never depends on the device's zone.
+class BaselineDay {
+  BaselineDay({
+    required this.date,
+    required this.dayStart,
+    required this.dayEnd,
+    required this.adjusted,
+  });
+
+  /// The day's local date, `YYYY-MM-DD`.
+  final String date;
+  final String dayStart;
+  final String dayEnd;
+
+  /// Whether these hours were set by hand for this one day.
+  final bool adjusted;
+
+  factory BaselineDay.fromJson(Map<String, dynamic> j) => BaselineDay(
+    date: j['date'] as String,
+    dayStart: j['dayStart'] as String,
+    dayEnd: j['dayEnd'] as String,
+    adjusted: j['adjusted'] as bool? ?? false,
+  );
 }
 
 /// An unmatched exception-feed event awaiting a human decision.
@@ -996,6 +1237,77 @@ class ConflictEventRef {
   }
 }
 
+/// The kept time of a conflict's loser on each side of its winner (see
+/// [Conflict.loserSides]).
+class LoserSides {
+  LoserSides({this.before, this.after, this.keptFrom, this.keptUntil});
+
+  /// The kept time before the winner, clipped to end by its start; null when
+  /// nothing of the loser is kept before it.
+  final ({DateTime start, DateTime end})? before;
+
+  /// The kept time after the winner, clipped to start at its end.
+  final ({DateTime start, DateTime end})? after;
+
+  /// Where the kept time beyond [before] / [after] starts / ends — what
+  /// skipping that side would also drop. Null when there is none.
+  final DateTime? keptFrom;
+  final DateTime? keptUntil;
+
+  static ({DateTime start, DateTime end})? _span(Object? j) {
+    if (j is! Map<String, dynamic>) return null;
+    return (
+      start: parseTimestamp(j['dtstart']),
+      end: parseTimestamp(j['dtend']),
+    );
+  }
+
+  factory LoserSides.fromJson(Map<String, dynamic> j) => LoserSides(
+    before: _span(j['before']),
+    after: _span(j['after']),
+    keptFrom: j['keptFrom'] == null ? null : parseTimestamp(j['keptFrom']),
+    keptUntil: j['keptUntil'] == null ? null : parseTimestamp(j['keptUntil']),
+  );
+}
+
+/// What's left of a conflict's loser around its winner (see
+/// [Conflict.loserRemaining]).
+class LoserRemaining {
+  LoserRemaining({
+    required this.start,
+    required this.end,
+    this.keptBefore = false,
+    this.keptAfter = false,
+    this.keptFrom,
+    this.keptUntil,
+  });
+
+  final DateTime start;
+  final DateTime end;
+
+  /// Other parts of the loser are still on the calendar that day before /
+  /// after this span — what skipping that half would also drop, since "not
+  /// needed" runs to the event's own edge.
+  final bool keptBefore;
+  final bool keptAfter;
+
+  /// Where that kept time starts (before) / ends (after). Not necessarily the
+  /// loser's own edge: another decision may already have dropped the very
+  /// start or end of the day. Null when nothing is kept on that side, or from
+  /// an older server.
+  final DateTime? keptFrom;
+  final DateTime? keptUntil;
+
+  factory LoserRemaining.fromJson(Map<String, dynamic> j) => LoserRemaining(
+    start: parseTimestamp(j['dtstart']),
+    end: parseTimestamp(j['dtend']),
+    keptBefore: j['keptBefore'] as bool? ?? false,
+    keptAfter: j['keptAfter'] as bool? ?? false,
+    keptFrom: j['keptFrom'] == null ? null : parseTimestamp(j['keptFrom']),
+    keptUntil: j['keptUntil'] == null ? null : parseTimestamp(j['keptUntil']),
+  );
+}
+
 /// An agenda overlap on one member's unified calendar — they can't be in two
 /// places at once. The lower-priority [loser] is the one that would be split or
 /// trimmed around the higher-priority [winner] if resolved.
@@ -1005,11 +1317,20 @@ class Conflict {
     required this.familyMemberId,
     required this.loser,
     required this.winner,
+    this.status = 'pending',
     this.suggestedTravelMin,
+    this.loserRemaining,
+    this.loserAlreadyCleared = false,
+    this.loserSides,
   });
 
   final String id;
   final String familyMemberId;
+
+  /// How the conflict has been handled: `pending` (awaiting a decision),
+  /// `resolved` (the loser was split around the winner) or `dismissed` (both
+  /// events kept as scheduled).
+  final String status;
   final ConflictEventRef loser;
   final ConflictEventRef winner;
 
@@ -1018,13 +1339,58 @@ class Conflict {
   /// either end isn't geocoded, in which case the handles start at zero.
   final int? suggestedTravelMin;
 
-  factory Conflict.fromJson(Map<String, dynamic> j) => Conflict(
-    id: j['id'] as String,
-    familyMemberId: j['familyMemberId'] as String,
-    loser: ConflictEventRef.fromJson(j['loser'] as Map<String, dynamic>),
-    winner: ConflictEventRef.fromJson(j['winner'] as Map<String, dynamic>),
-    suggestedTravelMin: j['suggestedTravelMin'] as int?,
-  );
+  /// The part of [loser] still on the calendar around [winner], after every
+  /// *other* resolved conflict on the same event has cut it (an earlier split
+  /// that day may already have trimmed it). Null when the server sent none —
+  /// the loser can't be cut, or an older server — and the sheet falls back to
+  /// [loser]'s own span.
+  final LoserRemaining? loserRemaining;
+
+  /// Other decisions that day already removed every part of [loser] that
+  /// [winner] overlaps, so there is nothing left for this one to split.
+  final bool loserAlreadyCleared;
+
+  /// The kept time of [loser] either side of [winner] that resolving this
+  /// conflict can still trim (travel) or drop ("not needed") — sent even when
+  /// [loserAlreadyCleared], since an appointment inside time another split
+  /// already cut can still pull back the kept time around it. Null from an
+  /// older server, or when the loser can't be cut.
+  final LoserSides? loserSides;
+
+  /// [loser] at the times the calendar currently has it around [winner]
+  /// ([loserRemaining]), or as listed when the server sent none.
+  ConflictEventRef get currentLoser {
+    final rem = loserRemaining;
+    if (rem == null) return loser;
+    return ConflictEventRef(
+      summary: loser.summary,
+      location: loser.location,
+      allDay: loser.allDay,
+      start: rem.start,
+      end: rem.end,
+    );
+  }
+
+  factory Conflict.fromJson(Map<String, dynamic> j) {
+    final rem = j['loserRemaining'];
+    return Conflict(
+      id: j['id'] as String,
+      familyMemberId: j['familyMemberId'] as String,
+      loser: ConflictEventRef.fromJson(j['loser'] as Map<String, dynamic>),
+      winner: ConflictEventRef.fromJson(j['winner'] as Map<String, dynamic>),
+      status: j['status'] as String? ?? 'pending',
+      suggestedTravelMin: j['suggestedTravelMin'] as int?,
+      loserRemaining: rem is Map<String, dynamic>
+          ? LoserRemaining.fromJson(rem)
+          : null,
+      // Present-but-null is the server saying "already cleared"; absent is
+      // "not computed".
+      loserAlreadyCleared: j.containsKey('loserRemaining') && rem == null,
+      loserSides: j['loserSides'] is Map<String, dynamic>
+          ? LoserSides.fromJson(j['loserSides'] as Map<String, dynamic>)
+          : null,
+    );
+  }
 }
 
 /// A member's designated unified-calendar target (the write-through mirror).
@@ -1132,6 +1498,7 @@ class EmailOutput {
     required this.verified,
     this.unsubscribed = false,
     this.padTravelTime = false,
+    this.maskTitle,
     this.label,
   });
 
@@ -1149,6 +1516,10 @@ class EmailOutput {
   /// Trips are sent starting earlier by the estimated drive, marked 🚗.
   final bool padTravelTime;
 
+  /// When set, every invite is titled this and carries no other non-time
+  /// details (description, location).
+  final String? maskTitle;
+
   factory EmailOutput.fromJson(Map<String, dynamic> j) => EmailOutput(
     id: j['id'] as String,
     email: j['email'] as String,
@@ -1158,6 +1529,7 @@ class EmailOutput {
     verified: j['verified'] as bool? ?? false,
     unsubscribed: j['unsubscribed'] as bool? ?? false,
     padTravelTime: j['padTravelTime'] as bool? ?? false,
+    maskTitle: j['maskTitle'] as String?,
   );
 }
 
@@ -1214,6 +1586,11 @@ enum NotificationCategory {
     'pending_decisions',
     'Events to sort out',
     'events to sort out',
+  ),
+  absenceNotices(
+    'absence_notices',
+    'Absence emails to school',
+    'absence emails',
   ),
   unclaimedTasks('unclaimed_tasks', 'Unclaimed tasks', 'unclaimed tasks'),
   myTasks('my_tasks', "Tasks I'm covering", 'what I’m covering');
@@ -1297,5 +1674,113 @@ class NotificationSchedule {
         lastSentAt: j['lastSentAt'] == null
             ? null
             : parseTimestamp(j['lastSentAt']),
+      );
+}
+
+/// The "Email school" notice for one child + school calendar + school day: who
+/// it goes to, the composed subject and body, and whether somebody has sent it.
+/// Nothing is sent by the server — the phone's mail app does it.
+class AbsenceNotice {
+  AbsenceNotice({
+    required this.familyMemberId,
+    required this.linkId,
+    required this.date,
+    required this.to,
+    required this.cc,
+    required this.subject,
+    required this.body,
+    required this.state,
+    required this.gapStamp,
+    required this.child,
+    required this.schedule,
+    required this.eventId,
+    this.sentBy,
+    this.sentAt,
+  });
+
+  final String familyMemberId;
+  final String linkId;
+
+  /// School date, `YYYY-MM-DD`.
+  final String date;
+  final List<String> to;
+  final List<String> cc;
+  final String subject;
+  final String body;
+
+  /// `outstanding` (never sent), `sent`, or `needs_update` (sent, but the times
+  /// have changed since).
+  final String state;
+
+  /// Snapshot of the times this composition describes; echoed to `/sent`.
+  final String gapStamp;
+  final String child;
+
+  /// "leaving at 10:00 AM and returning at 11:30 AM".
+  final String schedule;
+
+  /// An event (the appointment) the notice can be opened from.
+  final String eventId;
+  final String? sentBy;
+  final DateTime? sentAt;
+
+  bool get isSent => state == 'sent';
+  bool get needsUpdate => state == 'needs_update';
+
+  factory AbsenceNotice.fromJson(Map<String, dynamic> j) => AbsenceNotice(
+    familyMemberId: j['familyMemberId'] as String,
+    linkId: j['linkId'] as String,
+    date: j['date'] as String,
+    to: [for (final a in j['to'] as List<dynamic>) a as String],
+    cc: [for (final a in j['cc'] as List<dynamic>) a as String],
+    subject: j['subject'] as String,
+    body: j['body'] as String,
+    state: j['state'] as String,
+    gapStamp: j['gapStamp'] as String,
+    child: j['child'] as String? ?? '',
+    schedule: j['schedule'] as String? ?? '',
+    eventId: j['eventId'] as String? ?? '',
+    sentBy: j['sentBy'] as String?,
+    sentAt: j['sentAt'] == null ? null : parseTimestamp(j['sentAt']),
+  );
+}
+
+/// A child↔school-calendar link's "Email school" settings (admin-only).
+class AbsenceNoticeSettings {
+  AbsenceNoticeSettings({
+    required this.to,
+    required this.cc,
+    required this.subjectTemplate,
+    required this.bodyTemplate,
+    required this.includeReason,
+    required this.defaultSubject,
+    required this.defaultBody,
+  });
+
+  final List<String> to;
+  final List<String> cc;
+  final String subjectTemplate;
+  final String bodyTemplate;
+  final bool includeReason;
+
+  /// The server's stock wording — what "Reset wording" goes back to.
+  final String defaultSubject;
+  final String defaultBody;
+
+  /// No recipient ⇒ the feature is off for this link.
+  bool get enabled => to.isNotEmpty || cc.isNotEmpty;
+
+  factory AbsenceNoticeSettings.fromJson(Map<String, dynamic> j) =>
+      AbsenceNoticeSettings(
+        to: [for (final a in j['to'] as List<dynamic>) a as String],
+        cc: [for (final a in j['cc'] as List<dynamic>) a as String],
+        subjectTemplate: j['subjectTemplate'] as String,
+        bodyTemplate: j['bodyTemplate'] as String,
+        includeReason: j['includeReason'] as bool? ?? false,
+        defaultSubject:
+            (j['defaults'] as Map<String, dynamic>)['subjectTemplate']
+                as String,
+        defaultBody:
+            (j['defaults'] as Map<String, dynamic>)['bodyTemplate'] as String,
       );
 }

@@ -33,6 +33,11 @@ jobs:
       # reusable workflow's jobs are capped by this grant, so the job's own
       # `id-token: write` is not enough on its own.
       id-token: write
+      # Never used for staging, but deploy.yml's production-only
+      # `post-deploy-check` job (a nested call to prod-check.yml) requests it,
+      # and GitHub validates the request against this grant even when the job
+      # is skipped (same trap as `actions: read` above).
+      issues: write
     uses: ./.github/workflows/deploy.yml
     with:
       environment: staging
@@ -42,6 +47,7 @@ jobs:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+      CLOUDFLARE_IGT_FYI_ZONE_ID: ${{ secrets.CLOUDFLARE_IGT_FYI_ZONE_ID }}
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
       IOS_DIST_CERT_P12_BASE64: ${{ secrets.IOS_DIST_CERT_P12_BASE64 }}

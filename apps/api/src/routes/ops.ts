@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import type { HonoEnv } from '../env.js';
 import { analyticsConfig, num, queryAnalytics } from '../lib/analytics-sql.js';
 import { opsDashboardHtml } from '../lib/ops-dashboard.js';
+import { kekStatus, kekUsable } from '../lib/secrets.js';
 import { opsAuthMiddleware } from '../middleware/ops-auth.js';
 
 /**
@@ -16,6 +17,22 @@ export const opsRoutes = new Hono<HonoEnv>();
 opsRoutes.use('*', opsAuthMiddleware);
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
+
+// Thresholds for `GET /ops/health`. The cron fires every 15 minutes.
+/** No family has finished a cron tick for this long ⇒ the cron/queue is down. */
+export const HEALTH_TICK_MAX_AGE_MS = 30 * MINUTE_MS;
+/** A family whose last tick finished longer ago than this is stuck. */
+export const HEALTH_FAMILY_MAX_AGE_MS = 45 * MINUTE_MS;
+/** A never-ticked family is only stale once it is older than this. */
+export const HEALTH_NEW_FAMILY_GRACE_MS = 45 * MINUTE_MS;
+/** Window for "recent" mirror failures. */
+export const HEALTH_MIRROR_WINDOW_MS = 60 * MINUTE_MS;
+/** A feed failing this many polls in a row counts as failing (`feeds.consecutiveFailures`). */
+export const HEALTH_FEED_FAILURES = 3;
+/** A warning check fails only when at least this many, and this share, are failing. */
+export const HEALTH_WARN_MIN_COUNT = 2;
+export const HEALTH_WARN_MIN_RATIO = 0.25;
 
 /** Default 30, clamped to 1–90 (also Analytics Engine's retention). */
 function clampDays(raw: string | undefined): number {
@@ -42,6 +59,111 @@ async function grouped(
   return res.results ?? [];
 }
 
+type Severity = 'critical' | 'warning';
+type Check = { ok: boolean; severity: Severity; value: unknown; threshold: unknown };
+
+const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
+
+/** A warning check over "count of total are failing": fails on both a count and a ratio floor. */
+function ratioCheck(count: number, total: number, extraThreshold: object): Check {
+  const ratio = total === 0 ? 0 : count / total;
+  return {
+    ok: !(count >= HEALTH_WARN_MIN_COUNT && ratio > HEALTH_WARN_MIN_RATIO),
+    severity: 'warning',
+    value: { count, total, ratio },
+    threshold: { minCount: HEALTH_WARN_MIN_COUNT, minRatio: HEALTH_WARN_MIN_RATIO, ...extraThreshold },
+  };
+}
+
+/**
+ * Machine-readable health for external probes (the production check, the
+ * canary gate). Always HTTP 200 — a failing check is data, the caller decides.
+ *
+ * Checks are `critical` (the platform itself is broken: cron not ticking,
+ * families stuck, KEK unusable) or `warning` (some user's feed / target is
+ * broken, which a large installation always has a few of). Top-level `ok` is
+ * every critical check; `warnings` is true if any warning check fails.
+ *
+ * Liveness is `families.lastTickAt`, stamped by `runFamilyTick` at the end of
+ * every non-skipped tick. One row per family, so the queries are bounded by the
+ * number of families, never by history (AGENTS.md "active horizon").
+ */
+opsRoutes.get('/health', async (c) => {
+  const db = c.env.DB;
+  const now = Date.now();
+
+  const [latest, staleCount, staleRows, feedsTotal, feedsFailing, targetsTotal, targetsFailing] =
+    await Promise.all([
+      db.prepare('select max(last_tick_at) as t from families').first<{ t: number | null }>(),
+      scalar(
+        db,
+        `select count(*) as n from families
+         where coalesce(last_tick_at, 0) < ? and (last_tick_at is not null or created_at < ?)`,
+        now - HEALTH_FAMILY_MAX_AGE_MS,
+        now - HEALTH_NEW_FAMILY_GRACE_MS,
+      ),
+      db
+        .prepare(
+          `select id, last_tick_at as last from families
+           where coalesce(last_tick_at, 0) < ? and (last_tick_at is not null or created_at < ?)
+           order by coalesce(last_tick_at, 0) limit 20`,
+        )
+        .bind(now - HEALTH_FAMILY_MAX_AGE_MS, now - HEALTH_NEW_FAMILY_GRACE_MS)
+        .all<{ id: string; last: number | null }>(),
+      scalar(db, "select count(*) as n from feeds where status != 'paused'"),
+      scalar(
+        db,
+        "select count(*) as n from feeds where status != 'paused' and consecutive_failures >= ?",
+        HEALTH_FEED_FAILURES,
+      ),
+      scalar(db, 'select count(*) as n from member_calendars'),
+      scalar(
+        db,
+        'select count(*) as n from member_calendars where mirror_failures > 0 and mirror_attempted_at >= ?',
+        now - HEALTH_MIRROR_WINDOW_MS,
+      ),
+    ]);
+
+  const lastTickAt = latest?.t ?? null;
+  const tickAgeMs = lastTickAt === null ? null : Math.max(0, now - lastTickAt);
+  const kek = kekStatus(c.env);
+
+  const checks: Record<string, Check> = {
+    cronTick: {
+      // Null (no family has ticked yet) is not itself a failure: a family that
+      // *should* have ticked by now is caught by `staleFamilies`.
+      ok: tickAgeMs === null || tickAgeMs <= HEALTH_TICK_MAX_AGE_MS,
+      severity: 'critical',
+      value: { lastTickAt: iso(lastTickAt), ageMs: tickAgeMs },
+      threshold: { maxAgeMs: HEALTH_TICK_MAX_AGE_MS },
+    },
+    staleFamilies: {
+      ok: staleCount === 0,
+      severity: 'critical',
+      // `count` is the total; `families` lists at most 20, stalest first.
+      value: {
+        count: staleCount,
+        families: (staleRows.results ?? []).map((r) => ({
+          familyId: r.id,
+          lastTickAt: iso(r.last),
+        })),
+      },
+      threshold: { maxAgeMs: HEALTH_FAMILY_MAX_AGE_MS, newFamilyGraceMs: HEALTH_NEW_FAMILY_GRACE_MS },
+    },
+    kek: { ok: kekUsable(kek), severity: 'critical', value: kek, threshold: 'usable' },
+    failingFeeds: ratioCheck(feedsFailing, feedsTotal, { consecutiveFailures: HEALTH_FEED_FAILURES }),
+    mirrorFailures: ratioCheck(targetsFailing, targetsTotal, { windowMs: HEALTH_MIRROR_WINDOW_MS }),
+  };
+
+  const all = Object.values(checks);
+  return c.json({
+    ok: all.filter((k) => k.severity === 'critical').every((k) => k.ok),
+    warnings: all.filter((k) => k.severity === 'warning').some((k) => !k.ok),
+    time: new Date(now).toISOString(),
+    checks,
+  });
+});
+
 opsRoutes.get('/summary', async (c) => {
   const db = c.env.DB;
   const now = Date.now();
@@ -55,6 +177,9 @@ opsRoutes.get('/summary', async (c) => {
     activeFeeds,
     pausedFeeds,
     erroredFeeds,
+    targetCalendars,
+    readBackFailing,
+    mirrorFailing,
     calendarEvents7d,
     calendarEvents30d,
     sourceEvents30d,
@@ -66,6 +191,9 @@ opsRoutes.get('/summary', async (c) => {
     scalar(db, "select count(*) as n from feeds where status = 'active'"),
     scalar(db, "select count(*) as n from feeds where status = 'paused'"),
     scalar(db, "select count(*) as n from feeds where status = 'error'"),
+    scalar(db, 'select count(*) as n from member_calendars'),
+    scalar(db, 'select count(*) as n from member_calendars where read_back_failures > 0'),
+    scalar(db, 'select count(*) as n from member_calendars where mirror_failures > 0'),
     scalar(db, 'select count(*) as n from calendar_events where created_at >= ?', since7d),
     scalar(db, 'select count(*) as n from calendar_events where created_at >= ?', since30d),
     scalar(db, 'select count(*) as n from source_events where created_at >= ?', since30d),
@@ -77,6 +205,9 @@ opsRoutes.get('/summary', async (c) => {
     families,
     members,
     feeds: { active: activeFeeds, paused: pausedFeeds, error: erroredFeeds },
+    // Target calendars with a failed last attempt in either direction — the
+    // counterpart of `feeds.error`, which these would otherwise never show up in.
+    targets: { total: targetCalendars, readBackFailing, mirrorFailing },
     calendarEvents: { last7d: calendarEvents7d, last30d: calendarEvents30d },
     sourceEvents: { last30d: sourceEvents30d },
     tasksByStatus,
@@ -190,6 +321,60 @@ opsRoutes.get('/requests', async (c) => {
     console.error('ops requests query failed', err);
     return c.json(
       { configured: true, days, error: err instanceof Error ? err.message : 'query_failed' },
+      502,
+    );
+  }
+});
+
+/** Default 60, clamped to 5–1440 (24h). */
+function clampMinutes(raw: string | undefined): number {
+  return Math.min(1440, Math.max(5, Math.floor(Number(raw ?? 60)) || 60));
+}
+
+/**
+ * Per Worker version over the last `minutes`: requests, 5xx rate and p95
+ * latency, for comparing a canary against the version it replaces. Same
+ * weighting as `/requests` (`_sample_interval`); version id is blob5.
+ * Points written before the column existed have no blob5 and group as 'unknown'.
+ */
+opsRoutes.get('/versions', async (c) => {
+  const minutes = clampMinutes(c.req.query('minutes'));
+  const cfg = analyticsConfig(c.env);
+  if (!cfg) return c.json({ configured: false, minutes });
+
+  try {
+    const rows = await queryAnalytics<{
+      version: string;
+      n: unknown;
+      e5xx: unknown;
+      p95: unknown;
+    }>(
+      cfg,
+      `SELECT blob5 AS version, SUM(_sample_interval) AS n,
+              sumIf(_sample_interval, blob4 = '5xx') AS e5xx,
+              quantileWeighted(0.95)(double2, _sample_interval) AS p95
+       FROM ${cfg.dataset} WHERE timestamp > NOW() - INTERVAL '${minutes}' MINUTE
+       GROUP BY version ORDER BY n DESC LIMIT 50`,
+    );
+    return c.json({
+      configured: true,
+      minutes,
+      versions: rows.map((r) => {
+        const n = num(r.n);
+        const e5xx = num(r.e5xx);
+        return {
+          version: r.version || 'unknown',
+          n,
+          e5xx,
+          rate5xx: n > 0 ? e5xx / n : 0,
+          p95Ms: Math.round(num(r.p95)),
+        };
+      }),
+    });
+  } catch (err) {
+    console.error('ops versions query failed', err);
+    return c.json(
+      { configured: true, minutes, error: err instanceof Error ? err.message : 'query_failed' },
       502,
     );
   }

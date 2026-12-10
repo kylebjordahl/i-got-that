@@ -9,6 +9,7 @@ import {
   inArray,
   isNull,
   linkBaselineChanges,
+  linkDayOverrides,
   lte,
   linkRules,
   lt,
@@ -16,6 +17,8 @@ import {
   gt,
   pendingDecisions,
   sourceEvents,
+  sql,
+  tasks,
 } from '@igt/db';
 import {
   DAY_MS,
@@ -36,6 +39,7 @@ import {
   type GeoLocation,
   type PendingDecisionKind,
 } from '@igt/domain';
+import { batchChunked, type BatchStatement, chunkForD1 } from '../lib/d1.js';
 
 type FeedRow = typeof feeds.$inferSelect;
 type LinkRow = typeof familyMemberFeeds.$inferSelect;
@@ -47,14 +51,70 @@ export interface SynthesisWindowOptions {
   windowEnd?: Date;
 }
 
+/** How far ahead synthesis (and read-back) look: 30 days from the start of the UTC day. */
+export const SYNTHESIS_WINDOW_MS = 30 * DAY_MS;
+
 /** The shared 30-day forward window synthesis (and read-back) operate over. */
 export function synthesisWindow(opts: SynthesisWindowOptions = {}): {
   start: Date;
   end: Date;
 } {
   const start = startOfUtcDay(opts.windowStart ?? new Date());
-  const end = opts.windowEnd ?? new Date(start.getTime() + 30 * DAY_MS);
+  const end = opts.windowEnd ?? new Date(start.getTime() + SYNTHESIS_WINDOW_MS);
   return { start, end };
+}
+
+/**
+ * "Overlaps the window" as a SQL condition on a row's `[dtstart, dtend)` span:
+ * `dtstart < end AND (dtstart >= start OR dtend > start)`. A span that began
+ * before the window but is still running at `window.start` counts, because
+ * every reader (`occurrenceInWindow` in @igt/ical, and so ingest, read-back
+ * and the synthesis engine) reports those spans too. Any query that has to
+ * agree with what a reader/engine returns must use THIS predicate, not
+ * `dtstart >= window.start` — a mismatch makes the row fall out of the
+ * "existing" set while the reader still reports it, so the next pass INSERTs
+ * a duplicate and trips the `(familyMemberId, synthKey)` unique index. One
+ * shared helper so the copies can't drift. A null `dtend` (a point) only
+ * overlaps by its start.
+ */
+export function overlapsWindow(
+  dtstart: typeof calendarEvents.dtstart | typeof sourceEvents.dtstart,
+  dtend: typeof calendarEvents.dtend | typeof sourceEvents.dtend,
+  window: { start: Date; end: Date },
+) {
+  return and(
+    lt(dtstart, window.end),
+    or(gte(dtstart, window.start), gt(dtend, window.start)),
+  );
+}
+
+/** How far behind the synthesis window the "still active" horizon reaches. */
+export const ACTIVE_LOOKBACK_MS = 30 * DAY_MS;
+
+/**
+ * The range of a family's calendar the recurring passes (mirror, travel origin,
+ * claim true-up, task rebuilds) still work over: the synthesis window plus the
+ * 30 days behind it, so the recent past is still healed and cleaned up. Nothing
+ * prunes finished rows, so those passes must be bounded by this rather than by
+ * "everything the family ever had", or their cost grows with every day of
+ * history on every cron tick and queue job. Passes that must also follow what
+ * lies ahead (the mirror, claims) cut off only the past, at `start`.
+ */
+export function activeHorizon(opts: SynthesisWindowOptions = {}): { start: Date; end: Date } {
+  const window = synthesisWindow(opts);
+  return { start: new Date(window.start.getTime() - ACTIVE_LOOKBACK_MS), end: window.end };
+}
+
+/**
+ * A calendar event or task that has not finished before `from`: it ends at or
+ * after it, however far ahead. A null `dtend` is an instant at `dtstart`.
+ */
+export function endsAtOrAfter(
+  dtstart: typeof calendarEvents.dtstart | typeof tasks.dtstart,
+  dtend: typeof calendarEvents.dtend | typeof tasks.dtend,
+  from: Date,
+) {
+  return sql`coalesce(${dtend}, ${dtstart}) >= ${from.getTime()}`;
 }
 
 export interface SynthesizeResult {
@@ -64,16 +124,22 @@ export interface SynthesizeResult {
   pendingOpen: number;
 }
 
-/** djb2 over the payload (schedule) fields of a unified-calendar event. */
-export function hashCalendarEvent(e: {
-  dtstart: Date;
-  dtend: Date | null;
-  allDay: boolean;
-  summary: string | null;
-  location: string | null;
-  locationGeo?: GeoLocation | null;
-  description: string | null;
-}): string {
+/**
+ * djb2 over the payload (schedule) fields of a unified-calendar event.
+ * `matchText` is text a rule reads that the row doesn't carry (see below).
+ */
+export function hashCalendarEvent(
+  e: {
+    dtstart: Date;
+    dtend: Date | null;
+    allDay: boolean;
+    summary: string | null;
+    location: string | null;
+    locationGeo?: GeoLocation | null;
+    description: string | null;
+  },
+  matchText?: string | null,
+): string {
   const parts = [
     e.dtstart.toISOString(),
     e.dtend ? e.dtend.toISOString() : '',
@@ -84,6 +150,11 @@ export function hashCalendarEvent(e: {
     // (but keeps the same text) still resynthesizes and re-mirrors.
     geoKey(e.locationGeo),
     e.description ?? '',
+    // Text a rule reads that the row doesn't carry: a feed event's source
+    // DESCRIPTION. `contentHash` is also task-gen's dirty stamp, so an edit to
+    // that text has to move it or the event's tasks would be typed from the old
+    // text forever. Empty adds nothing, so events without one keep their hash.
+    ...(matchText ? [`m:${matchText}`] : []),
   ].join('|');
   let h = 5381;
   for (let i = 0; i < parts.length; i++) h = ((h << 5) + h) ^ parts.charCodeAt(i);
@@ -109,7 +180,9 @@ function toOccurrence(e: EventRow): SourceOccurrence {
     summary: e.summary,
     location: e.location,
     locationGeo: e.locationGeo,
-    description: null,
+    // For rule matching only: the engine never copies it onto the events it
+    // makes (see `occurrenceEvent`), so it doesn't reach the mirror or invites.
+    description: e.description,
     allDay: e.allDay,
     dtstart: e.dtstart,
     dtend: e.dtend,
@@ -129,20 +202,44 @@ function toRuleLike(r: typeof linkRules.$inferSelect): OverrideRuleLike {
 }
 
 /**
- * Upsert one desired event by (member, synthKey), skipping no-op rewrites via
- * contentHash. A changed payload leaves `tasksBuiltHash` stale so task-gen
- * reprocesses the event.
+ * The write that puts one desired event on the calendar, keyed by
+ * (member, synthKey), or null when the stored row already matches — a no-op
+ * rewrite is skipped via contentHash. A changed payload leaves `tasksBuiltHash`
+ * stale so task-gen reprocesses the event.
+ *
+ * Returned unawaited: a Drizzle builder is lazy (`await` is what runs it), and
+ * the caller sends the whole link's worth as `db.batch()` calls instead of one
+ * round trip per event.
+ *
+ * The provenance links (`sourceEventId`, `matchedRuleId`) are not part of the
+ * hash, but they are compared too: a row whose payload is unchanged still gets
+ * them rewritten when they differ. That is what heals a `bl:` baseline day
+ * written before it stopped carrying its exception event's id — that id is an
+ * ON DELETE CASCADE FK, so every baseline day still holding one would be
+ * deleted (and its tasks orphaned) when the exception left the feed. Rewriting
+ * them doesn't touch `contentHash`, so task-gen and the mirror see no change.
  */
-async function upsertIntent(
+function intentStatement(
   db: Db,
   feed: FeedRow,
   link: LinkRow,
   intent: EventIntent,
   existingByKey: Map<string, CalendarEventRow>,
-): Promise<boolean> {
-  const contentHash = hashCalendarEvent(intent);
+  sourceDescriptions: Map<string, string>,
+): BatchStatement | null {
+  const contentHash = hashCalendarEvent(
+    intent,
+    intent.sourceEventId ? sourceDescriptions.get(intent.sourceEventId) : undefined,
+  );
   const prior = existingByKey.get(intent.synthKey);
-  if (prior && prior.contentHash === contentHash) return false;
+  if (
+    prior &&
+    prior.contentHash === contentHash &&
+    prior.sourceEventId === intent.sourceEventId &&
+    prior.matchedRuleId === intent.matchedRuleId
+  ) {
+    return null;
+  }
 
   const payload = {
     dtstart: intent.dtstart,
@@ -157,18 +254,26 @@ async function upsertIntent(
     contentHash,
   };
   if (prior) {
-    await db.update(calendarEvents).set(payload).where(eq(calendarEvents.id, prior.id));
-  } else {
-    await db.insert(calendarEvents).values({
+    return db.update(calendarEvents).set(payload).where(eq(calendarEvents.id, prior.id));
+  }
+  // An upsert, not a bare insert: a concurrent synthesis (cron tick vs. a
+  // route handler's inline resynthesize) may have created this
+  // (member, synthKey) since our snapshot read, and the loser of that race
+  // must converge on the same row rather than throw on the unique index.
+  return db
+    .insert(calendarEvents)
+    .values({
       familyId: feed.familyId,
       familyMemberId: link.familyMemberId,
       provenance: 'synthesized',
       synthKey: intent.synthKey,
       linkId: link.id,
       ...payload,
+    })
+    .onConflictDoUpdate({
+      target: [calendarEvents.familyMemberId, calendarEvents.synthKey],
+      set: payload,
     });
-  }
-  return true;
 }
 
 /**
@@ -177,6 +282,11 @@ async function upsertIntent(
  * the source event's content changed — then the decision reopens and any event
  * created by the stale resolution is removed. Pending rows whose occurrence is
  * now handled by a rule are cleaned up.
+ *
+ * Every write is collected, in the order it has to apply, and sent as
+ * `db.batch()` calls at the end — the reads (one SELECT) come first and nothing
+ * below depends on a write having landed, so a link with nothing to change
+ * sends nothing and one with changes pays a round trip per 50, not per row.
  */
 async function reconcilePending(
   db: Db,
@@ -191,17 +301,29 @@ async function reconcilePending(
     .where(eq(pendingDecisions.linkId, link.id));
   const reportedSourceIds = new Set(engineResult.pending.map((p) => p.sourceEventId));
 
+  const writes: BatchStatement[] = [];
+  const deleteDecisions = (ids: string[]) =>
+    chunkForD1(ids).map((chunk) =>
+      db.delete(pendingDecisions).where(inArray(pendingDecisions.id, chunk)),
+    );
+
   // A feed that changed shape (exception ⇄ routed) leaves rows asking a
   // question that no longer exists. Drop this link's rows of the other kind
   // when they'd either sit in the queue forever (still pending) or collide with
   // a row we're about to raise for the same occurrence — the (link, source)
-  // unique index means the old row would block the new one outright.
-  for (const prior of all) {
-    if (prior.kind === kind) continue;
-    if (prior.status === 'pending' || reportedSourceIds.has(prior.sourceEventId)) {
-      await db.delete(pendingDecisions).where(eq(pendingDecisions.id, prior.id));
-    }
-  }
+  // unique index means the old row would block the new one outright. (It goes
+  // first in the batch for exactly that reason.)
+  writes.push(
+    ...deleteDecisions(
+      all
+        .filter(
+          (prior) =>
+            prior.kind !== kind &&
+            (prior.status === 'pending' || reportedSourceIds.has(prior.sourceEventId)),
+        )
+        .map((prior) => prior.id),
+    ),
+  );
 
   const existing = all.filter((p) => p.kind === kind);
   const existingBySource = new Map(existing.map((p) => [p.sourceEventId, p]));
@@ -210,46 +332,55 @@ async function reconcilePending(
   for (const intent of engineResult.pending) {
     const prior = existingBySource.get(intent.sourceEventId);
     if (!prior) {
-      await db.insert(pendingDecisions).values({
-        familyId: feed.familyId,
-        feedId: feed.id,
-        kind,
-        linkId: link.id,
-        familyMemberId: link.familyMemberId,
-        sourceEventId: intent.sourceEventId,
-        status: 'pending',
-        sourceContentHash: intent.contentHash,
-      });
+      // No-op if a concurrent synthesis raised the same (link, sourceEvent)
+      // decision since our read: either way exactly one pending row exists.
+      writes.push(
+        db
+          .insert(pendingDecisions)
+          .values({
+            familyId: feed.familyId,
+            feedId: feed.id,
+            kind,
+            linkId: link.id,
+            familyMemberId: link.familyMemberId,
+            sourceEventId: intent.sourceEventId,
+            status: 'pending',
+            sourceContentHash: intent.contentHash,
+          })
+          .onConflictDoNothing(),
+      );
       open++;
       continue;
     }
     if (prior.status === 'pending') {
       open++;
       if (prior.sourceContentHash !== intent.contentHash) {
-        await db
-          .update(pendingDecisions)
-          .set({ sourceContentHash: intent.contentHash })
-          .where(eq(pendingDecisions.id, prior.id));
+        writes.push(
+          db
+            .update(pendingDecisions)
+            .set({ sourceContentHash: intent.contentHash })
+            .where(eq(pendingDecisions.id, prior.id)),
+        );
       }
       continue;
     }
     // Resolved/dismissed: stay closed while the content is unchanged; reopen
     // (and drop the stale resolution event) when the feed event changed.
     if (prior.sourceContentHash !== intent.contentHash) {
-      await db
-        .update(pendingDecisions)
-        .set({
-          status: 'pending',
-          sourceContentHash: intent.contentHash,
-          resolvedTypes: null,
-          resolvedByMemberId: null,
-          resolvedAt: null,
-          dismissedAt: null,
-        })
-        .where(eq(pendingDecisions.id, prior.id));
-      await db
-        .delete(calendarEvents)
-        .where(eq(calendarEvents.pendingDecisionId, prior.id));
+      writes.push(
+        db
+          .update(pendingDecisions)
+          .set({
+            status: 'pending',
+            sourceContentHash: intent.contentHash,
+            resolvedTypes: null,
+            resolvedByMemberId: null,
+            resolvedAt: null,
+            dismissedAt: null,
+          })
+          .where(eq(pendingDecisions.id, prior.id)),
+        db.delete(calendarEvents).where(eq(calendarEvents.pendingDecisionId, prior.id)),
+      );
       open++;
     }
   }
@@ -257,11 +388,16 @@ async function reconcilePending(
   // A pending row whose occurrence the engine no longer reports is now handled
   // (a rule matched after a config change — for routing, someone's rules now
   // claim the event) or its source vanished (cascade).
-  for (const prior of existing) {
-    if (prior.status === 'pending' && !reportedSourceIds.has(prior.sourceEventId)) {
-      await db.delete(pendingDecisions).where(eq(pendingDecisions.id, prior.id));
-    }
-  }
+  writes.push(
+    ...deleteDecisions(
+      existing
+        .filter(
+          (prior) => prior.status === 'pending' && !reportedSourceIds.has(prior.sourceEventId),
+        )
+        .map((prior) => prior.id),
+    ),
+  );
+  await batchChunked(db, writes);
   return open;
 }
 
@@ -317,6 +453,34 @@ async function foldEffectiveBaselineChanges(
 }
 
 /**
+ * The links' one-off day hours (`link_day_overrides`) still ahead, deleting
+ * any whose date has left the window on the way. Synthesis never looks behind
+ * the window, so those can't shape a day again — the day's event already on
+ * the calendar is the history — and sweeping them keeps the table to today and
+ * later. The delete only goes out when there's something to sweep, so an
+ * ordinary run costs one read.
+ */
+async function loadDayOverrides(
+  db: Db,
+  links: LinkRow[],
+  today: string,
+): Promise<(typeof linkDayOverrides.$inferSelect)[]> {
+  const linkIds = links.map((l) => l.id);
+  const rows = await db
+    .select()
+    .from(linkDayOverrides)
+    .where(inArray(linkDayOverrides.linkId, linkIds));
+  if (rows.some((r) => r.date < today)) {
+    await db
+      .delete(linkDayOverrides)
+      .where(
+        and(inArray(linkDayOverrides.linkId, linkIds), lt(linkDayOverrides.date, today)),
+      );
+  }
+  return rows.filter((r) => r.date >= today);
+}
+
+/**
  * Module A — synthesis (SCHEDULE only). Runs each active link of a feed through
  * the pure engine and reconciles the member's unified calendar to the desired
  * set: upserts by (member, synthKey) with contentHash skip, deletes this link's
@@ -351,7 +515,8 @@ export async function synthesizeFeed(
       and(eq(familyMemberFeeds.feedId, feed.id), eq(familyMemberFeeds.active, true)),
     );
   if (links.length === 0) return result;
-  await foldEffectiveBaselineChanges(db, links, utcDayString(window.start.getTime()));
+  const today = utcDayString(window.start.getTime());
+  await foldEffectiveBaselineChanges(db, links, today);
 
   // Occurrences overlapping the window (a span that started before the window
   // still counts for the days it reaches into it). Dismissed events are ignored.
@@ -362,14 +527,18 @@ export async function synthesizeFeed(
       and(
         eq(sourceEvents.feedId, feed.id),
         isNull(sourceEvents.dismissedAt),
-        lt(sourceEvents.dtstart, window.end),
-        or(
-          gte(sourceEvents.dtstart, window.start),
-          gt(sourceEvents.dtend, window.start),
-        ),
+        overlapsWindow(sourceEvents.dtstart, sourceEvents.dtend, window),
       ),
     );
   const occurrences = occurrenceRows.map(toOccurrence);
+  // The source text the rules matched on, by source event: it isn't copied onto
+  // the calendar events, so it's folded into their hash instead (see
+  // `hashCalendarEvent`) — a description-only edit re-types the event's tasks.
+  const sourceDescriptions = new Map(
+    occurrenceRows.flatMap((r): [string, string][] =>
+      r.description ? [[r.id, r.description]] : [],
+    ),
+  );
 
   const allRules = await db
     .select()
@@ -396,6 +565,9 @@ export async function synthesizeFeed(
             ),
           )
       : [];
+  // So do the one-off hours set on single baseline days.
+  const allDayOverrides =
+    feed.mode === 'exception' ? await loadDayOverrides(db, links, today) : [];
 
   // Routed feeds are decided feed-wide before the per-link pass: every link's
   // `keep` pipeline sees the same occurrences, and an occurrence no link keeps
@@ -424,6 +596,7 @@ export async function synthesizeFeed(
       locationGeo: link.locationGeo,
       baselineSummary: baselineSummaryFor(feed),
       baselineChanges: allBaselineChanges.filter((b) => b.linkId === link.id),
+      dayOverrides: allDayOverrides.filter((o) => o.linkId === link.id),
     };
 
     const engineResult: EngineResult = routing
@@ -439,14 +612,15 @@ export async function synthesizeFeed(
 
     // Existing synthesized rows this link owns within the window (pd: rows are
     // keyed to the decision, not the link, and are never touched here). The
-    // overlap check must mirror the source-occurrence query above exactly: an
-    // event that started before the window but is still ongoing at
-    // window.start (e.g. an evening event in a negative-UTC-offset zone that
-    // straddles the UTC day boundary the window is computed from) is still
-    // reported by the engine every run. Without the same `dtend > window.start`
-    // clause here, its existing row would fall out of `existingByKey`, so
-    // `upsertIntent` would try to INSERT a duplicate of an unchanged event and
-    // crash the whole synthesis on the (familyMemberId, synthKey) unique index.
+    // overlap check must mirror the source-occurrence query above exactly (the
+    // shared `overlapsWindow` predicate): an event that started before the
+    // window but is still ongoing at window.start (e.g. an evening event in a
+    // negative-UTC-offset zone that straddles the UTC day boundary the window
+    // is computed from) is still reported by the engine every run. Without the
+    // same `dtend > window.start` clause here, its existing row would fall out
+    // of `existingByKey`, so `upsertIntent` would try to INSERT a duplicate of
+    // an unchanged event and crash the whole synthesis on the
+    // (familyMemberId, synthKey) unique index.
     const existing = await db
       .select()
       .from(calendarEvents)
@@ -454,11 +628,7 @@ export async function synthesizeFeed(
         and(
           eq(calendarEvents.linkId, link.id),
           eq(calendarEvents.provenance, 'synthesized'),
-          lt(calendarEvents.dtstart, window.end),
-          or(
-            gte(calendarEvents.dtstart, window.start),
-            gt(calendarEvents.dtend, window.start),
-          ),
+          overlapsWindow(calendarEvents.dtstart, calendarEvents.dtend, window),
         ),
       );
     const linkOwnedExisting = existing.filter(
@@ -476,20 +646,25 @@ export async function synthesizeFeed(
     // dinner someone resolved by hand last week, or a `keep` rule for the swim
     // practice someone routed here one-off — the human's event stands and the
     // engine's `ev:` copy is skipped, so the day doesn't show it twice. Only
-    // `ev:` intents are skipped: a `bl:` baseline day carries the matched
-    // occurrence's id too, and the day itself must still be synthesized.
+    // `ev:` intents are skipped: a `bl:` baseline day isn't a copy of any
+    // occurrence (it carries no `sourceEventId`), and the day itself must still
+    // be synthesized.
     const humanAccepted = new Set(
       existing
         .filter((e) => e.synthKey.startsWith('pd:') && e.sourceEventId)
         .map((e) => e.sourceEventId!),
     );
 
-    for (const stale of linkOwnedExisting) {
-      if (!desiredKeys.has(stale.synthKey)) {
-        await db.delete(calendarEvents).where(eq(calendarEvents.id, stale.id));
-        result.eventsRemoved++;
-      }
-    }
+    // The link's writes, stale rows first and then the desired set (an upsert
+    // never collides with a row this just removed). Sent as batches: this used
+    // to be one awaited statement per event — a round trip and a subrequest each.
+    const staleIds = linkOwnedExisting
+      .filter((stale) => !desiredKeys.has(stale.synthKey))
+      .map((stale) => stale.id);
+    const writes: BatchStatement[] = chunkForD1(staleIds).map((chunk) =>
+      db.delete(calendarEvents).where(inArray(calendarEvents.id, chunk)),
+    );
+    result.eventsRemoved += staleIds.length;
     for (const intent of engineResult.events) {
       if (
         intent.synthKey.startsWith('ev:') &&
@@ -498,10 +673,13 @@ export async function synthesizeFeed(
       ) {
         continue;
       }
-      if (await upsertIntent(db, feed, link, intent, existingByKey)) {
+      const write = intentStatement(db, feed, link, intent, existingByKey, sourceDescriptions);
+      if (write) {
+        writes.push(write);
         result.eventsUpserted++;
       }
     }
+    await batchChunked(db, writes);
 
     result.pendingOpen += await reconcilePending(
       db,
@@ -512,16 +690,11 @@ export async function synthesizeFeed(
     );
   }
 
-  // Stamp every processed occurrence so "needs synthesis" queries stay cheap.
-  for (const e of occurrenceRows) {
-    if (e.synthesizedHash !== e.contentHash) {
-      await db
-        .update(sourceEvents)
-        .set({ synthesizedHash: e.contentHash })
-        .where(eq(sourceEvents.id, e.id));
-    }
-  }
-
+  // There is deliberately no "stamp the occurrences we consumed" step:
+  // `source_events.synthesized_hash` used to be written here (one UPDATE per
+  // changed occurrence) but nothing ever read it — synthesis re-derives the
+  // whole desired set every run and skips unchanged rows by comparing against
+  // `calendar_events.content_hash`, so the stamp was pure write cost.
   return result;
 }
 

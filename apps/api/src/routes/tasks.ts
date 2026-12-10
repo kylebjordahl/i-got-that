@@ -4,12 +4,14 @@ import {
   calendarEvents,
   conflicts,
   eq,
+  familyMemberFeeds,
   familyMembers,
   feeds,
   getDb,
   gte,
   inArray,
   isNull,
+  linkDayOverrides,
   linkRules,
   lt,
   pendingDecisions,
@@ -22,36 +24,62 @@ import {
   ConvertTaskInput,
   ResolveConflictInput,
   ResolvePendingDecisionInput,
+  SetBaselineDayHoursInput,
   SetEventTravelTimeInput,
   SetTaskDurationInput,
   UnassignTaskInput,
 } from '@igt/domain';
 import {
   estimateTravelMinutes,
+  eventLocalDay,
+  localDay,
+  parseBaselineKey,
   ruleMatches,
-  startOfUtcDay,
   transitionWindow,
+  utcDayString,
+  wallTimeOf,
   wallTimeToUtc,
 } from '@igt/classification';
-import { Hono } from 'hono';
+import { type Context, Hono } from 'hono';
 import type { HonoEnv } from '../env.js';
 import { requireFamilyMember } from '../middleware/auth.js';
 import { ownersOf, removeClaimEvent, syncClaimEvents } from '../services/claim.js';
 import {
   hydrateConflicts,
-  reconcileMemberConflicts,
+  remainingLoserSpans,
   scheduleStamp,
 } from '../services/conflicts.js';
 import { enqueueReconcile, getProductionRegistry, syncFamilyMirror } from '../services/mirror.js';
-import { resynthesizeFeed } from '../services/pipeline.js';
+import { type PipelineContext, resynthesizeFeed, runPipeline } from '../services/pipeline.js';
 import { buildKekKeySet } from '../lib/secrets.js';
-import { hashCalendarEvent } from '../services/synthesis.js';
-import { buildMemberTasks } from '../services/task-gen.js';
+import { hashCalendarEvent, synthesisWindow } from '../services/synthesis.js';
+import { buildMemberTasks, eventsSkippedByTaskRules } from '../services/task-gen.js';
 import { ownerRowsFor, setTaskOwners, withOwners } from '../services/task-owners.js';
 
 /** Mounted under /families/:familyId (auth applied by parent router). */
 export const taskRoutes = new Hono<HonoEnv>();
 taskRoutes.use('*', requireFamilyMember);
+
+/**
+ * Re-run conflicts → task-gen → claim true-up for the members a decision just
+ * changed, then queue the mirror: `runPipeline` with nothing to ingest or
+ * synthesize. The mirror job is family-wide because the true-up can move a
+ * claimed event on any caretaker's calendar, and a released claim lands on one
+ * who isn't one of `memberIds`.
+ */
+function rerunMembers(
+  c: PipelineContext,
+  db: ReturnType<typeof getDb>,
+  familyId: string,
+  memberIds: string[],
+) {
+  return runPipeline(
+    c,
+    db,
+    { familyId, memberIds },
+    { ingest: 'none', synthesize: false, readBack: false, mirror: 'enqueue' },
+  );
+}
 
 // --- Tasks (the claim hub) -------------------------------------------------
 
@@ -410,13 +438,15 @@ function resolvedPayload(
   let dtstart = source.dtstart;
   let dtend = source.dtend;
   let allDay = source.allDay;
+  // The wall-clock time lands on the event's LOCAL date — a timed event's UTC
+  // date is the next day for an evening start west of UTC.
   if (d.startTime) {
-    dtstart = wallTimeToUtc(startOfUtcDay(source.dtstart), d.startTime, 8, tz);
+    dtstart = wallTimeToUtc(eventLocalDay({ dtstart, allDay }, tz), d.startTime, 8, tz);
     allDay = false;
     dtend = dtend && dtend.getTime() > dtstart.getTime() ? dtend : null;
   }
   if (d.endTime) {
-    dtend = wallTimeToUtc(startOfUtcDay(dtstart), d.endTime, 15, tz);
+    dtend = wallTimeToUtc(eventLocalDay({ dtstart, allDay }, tz), d.endTime, 15, tz);
     allDay = false;
   }
   return {
@@ -544,7 +574,10 @@ taskRoutes.post('/pending-decisions/:decisionId/resolve', async (c) => {
       const occurrence = {
         summary: source.summary,
         location: source.location,
-        description: null,
+        // What synthesis will match the new rule against (the source's own
+        // DESCRIPTION), so a `keep` rule on description can be made from the
+        // event it came from.
+        description: source.description,
         allDay: source.allDay,
         dtstart: source.dtstart,
         dtend: source.dtend,
@@ -591,11 +624,7 @@ taskRoutes.post('/pending-decisions/:decisionId/resolve', async (c) => {
     if (d.rule && feed) {
       await resynthesizeFeed(c, db, feed);
     } else {
-      for (const row of targets) {
-        await reconcileMemberConflicts(db, row.familyMemberId);
-        await buildMemberTasks(db, row.familyMemberId);
-      }
-      enqueueReconcile(c, { kind: 'family', familyId: me.familyId });
+      await rerunMembers(c, db, me.familyId, [...new Set(targets.map((t) => t.familyMemberId))]);
     }
     return c.json({ ok: true, routedTo: targets.map((t) => t.familyMemberId) });
   }
@@ -607,9 +636,7 @@ taskRoutes.post('/pending-decisions/:decisionId/resolve', async (c) => {
   // Resolving accepts the event onto the calendar as a normal scheduled day;
   // task typing then flows through the member's task rules like any event.
   await acceptOnto(decision);
-  await reconcileMemberConflicts(db, decision.familyMemberId);
-  await buildMemberTasks(db, decision.familyMemberId);
-  enqueueReconcile(c, { kind: 'member', memberId: decision.familyMemberId });
+  await rerunMembers(c, db, me.familyId, [decision.familyMemberId]);
   return c.json({ ok: true });
 });
 
@@ -664,17 +691,22 @@ taskRoutes.post('/pending-decisions/:decisionId/dismiss', async (c) => {
  *
  * Defaults to `status=pending` (Home's decision queue). Pass `status=resolved`
  * to list overrides currently in effect (e.g. a member's masked/split events),
- * and `memberId` to scope to one member.
+ * `status=all` for every conflict however it was handled (each row carries its
+ * `status`), and `memberId` to scope to one member.
  */
 taskRoutes.get('/conflicts', async (c) => {
   const db = getDb(c.env.DB);
   const familyId = c.get('member').familyId;
   const statusParam = c.req.query('status') ?? 'pending';
-  const status = ConflictStatus.options.includes(statusParam as ConflictStatus)
-    ? (statusParam as ConflictStatus)
-    : 'pending';
+  const status =
+    statusParam === 'all'
+      ? 'all'
+      : ConflictStatus.options.includes(statusParam as ConflictStatus)
+        ? (statusParam as ConflictStatus)
+        : 'pending';
   const memberId = c.req.query('memberId');
-  const conditions = [eq(conflicts.familyId, familyId), eq(conflicts.status, status)];
+  const conditions = [eq(conflicts.familyId, familyId)];
+  if (status !== 'all') conditions.push(eq(conflicts.status, status));
   if (memberId) conditions.push(eq(conflicts.familyMemberId, memberId));
   const rows = await db
     .select()
@@ -686,6 +718,7 @@ taskRoutes.get('/conflicts', async (c) => {
   // Rows whose events have vanished are dropped by the hydrator (they clear on
   // the next reconcile).
   const hydrated = await hydrateConflicts(db, [familyId], rows);
+  const remaining = await remainingLoserSpans(db, familyId, hydrated);
   const out = hydrated.map(({ conflict: r, loser, winner }) => ({
     id: r.id,
     familyMemberId: r.familyMemberId,
@@ -693,6 +726,17 @@ taskRoutes.get('/conflicts', async (c) => {
     createdAt: r.createdAt,
     loser,
     winner,
+    // The loser as the calendar has it around this winner right now: another
+    // resolved conflict on the same day may already have cut it, and the sheet
+    // should draw the halves from what's actually left, not the original span.
+    // Null: those other decisions already removed everything this winner
+    // overlaps. Absent: the loser can't be cut (all-day / open-ended).
+    ...(remaining.has(r.id) ? { loserRemaining: remaining.get(r.id)!.remaining } : {}),
+    // The kept time either side of the winner that resolving this conflict
+    // can still trim or drop — present even when `loserRemaining` is null
+    // (the winner falls inside time another split already cut), so the sheet
+    // can still offer travel and "not needed" there.
+    ...(remaining.has(r.id) ? { loserSides: remaining.get(r.id)!.sides } : {}),
     // Splitting the loser around the winner means leaving one place and
     // coming back to it, so both buffers are the same trip. Suggested only
     // when both ends are geocoded — the sheet leaves the handles at zero
@@ -792,9 +836,7 @@ taskRoutes.post('/conflicts/:conflictId/resolve', async (c) => {
       ...stamps,
     })
     .where(eq(conflicts.id, conflict.id));
-  await reconcileMemberConflicts(db, conflict.familyMemberId);
-  await buildMemberTasks(db, conflict.familyMemberId);
-  enqueueReconcile(c, { kind: 'member', memberId: conflict.familyMemberId });
+  await rerunMembers(c, db, me.familyId, [conflict.familyMemberId]);
   return c.json({ ok: true });
 });
 
@@ -823,9 +865,7 @@ taskRoutes.post('/conflicts/:conflictId/dismiss', async (c) => {
       ...stamps,
     })
     .where(eq(conflicts.id, conflict.id));
-  await reconcileMemberConflicts(db, conflict.familyMemberId);
-  await buildMemberTasks(db, conflict.familyMemberId);
-  enqueueReconcile(c, { kind: 'member', memberId: conflict.familyMemberId });
+  await rerunMembers(c, db, me.familyId, [conflict.familyMemberId]);
   return c.json({ ok: true });
 });
 
@@ -857,9 +897,7 @@ taskRoutes.post('/conflicts/:conflictId/revert', async (c) => {
       afterNeeded: true,
     })
     .where(eq(conflicts.id, conflict.id));
-  await reconcileMemberConflicts(db, conflict.familyMemberId);
-  await buildMemberTasks(db, conflict.familyMemberId);
-  enqueueReconcile(c, { kind: 'member', memberId: conflict.familyMemberId });
+  await rerunMembers(c, db, me.familyId, [conflict.familyMemberId]);
   return c.json({ ok: true });
 });
 
@@ -908,6 +946,7 @@ taskRoutes.get('/calendar-events', async (c) => {
       location: calendarEvents.location,
       travelTimeOverrideMin: calendarEvents.travelTimeOverrideMin,
       synthKey: calendarEvents.synthKey,
+      sourceEventId: calendarEvents.sourceEventId,
       generatesFamilyTasks: familyMembers.generatesFamilyTasks,
     })
     .from(calendarEvents)
@@ -918,30 +957,102 @@ taskRoutes.get('/calendar-events', async (c) => {
     .where(and(...conditions))
     .orderBy(asc(calendarEvents.dtstart));
 
+  const skipped = await eventsSkippedByTaskRules(db, rows);
+  const baselineDays = await baselineDaysFor(db, familyId, rows);
+
   // Why an event can't carry claimable tasks, so a client showing one with none
   // can say which of these it is rather than just "nothing to claim". Null ⇒ it
   // is eligible, and any absence of tasks is a dismissal or a stale build.
   return c.json({
-    events: rows.map(({ synthKey, generatesFamilyTasks, ...e }) => ({
+    events: rows.map(({ synthKey, sourceEventId: _source, generatesFamilyTasks, ...e }) => ({
       ...e,
       taskIneligibleReason: taskIneligibleReason({
         provenance: e.provenance,
         synthKey,
         generatesFamilyTasks,
+        skippedByRule: skipped.has(e.id),
       }),
+      baselineDay: baselineDays.get(e.id) ?? null,
     })),
   });
 });
 
 /**
- * Why an event is structurally incapable of carrying claimable tasks — the same
- * three exclusions task-gen applies, named so a client can explain them:
+ * The earliest baseline day a person can still change in `tz`: one synthesis
+ * still shapes (it walks days from the window's start date) that hasn't
+ * already passed where the school is — east of UTC the local date runs ahead
+ * of the window's, so its start date can be yesterday there.
+ */
+function firstAdjustableDay(tz: string): string {
+  const windowDay = utcDayString(synthesisWindow().start.getTime());
+  const localToday = utcDayString(localDay(new Date(), tz).getTime());
+  return localToday > windowDay ? localToday : windowDay;
+}
+
+/**
+ * What a client needs to offer "change this day's hours" on the baseline days
+ * among `rows`, by event id: the day's date, its hours as they stand (wall
+ * clock in the feed's timezone — what `PUT .../day-hours` takes back, so a
+ * device in another zone still edits the school's own times), and whether
+ * they're a one-off. Only an unsplit `bl:` day that hasn't passed qualifies:
+ * `rows` never holds a masked day, and the `cf:` segments cut from one get
+ * nothing, since changing a split day would reopen its conflict.
+ */
+async function baselineDaysFor(
+  db: ReturnType<typeof getDb>,
+  familyId: string,
+  rows: { id: string; synthKey: string; dtstart: Date; dtend: Date | null }[],
+): Promise<Map<string, { date: string; dayStart: string; dayEnd: string; adjusted: boolean }>> {
+  const out = new Map<string, { date: string; dayStart: string; dayEnd: string; adjusted: boolean }>();
+  const days = rows.flatMap((row) => {
+    const day = parseBaselineKey(row.synthKey);
+    return day && row.dtend ? [{ row, dtend: row.dtend, ...day }] : [];
+  });
+  if (days.length === 0) return out;
+
+  // Family-bounded (its links, and overrides swept once their day has passed).
+  const tzByLink = new Map(
+    (
+      await db
+        .select({ id: familyMemberFeeds.id, timezone: feeds.timezone })
+        .from(familyMemberFeeds)
+        .innerJoin(feeds, eq(feeds.id, familyMemberFeeds.feedId))
+        .where(eq(familyMemberFeeds.familyId, familyId))
+    ).map((l) => [l.id, l.timezone ?? 'UTC']),
+  );
+  const overridden = new Set(
+    (
+      await db
+        .select({ linkId: linkDayOverrides.linkId, date: linkDayOverrides.date })
+        .from(linkDayOverrides)
+        .where(eq(linkDayOverrides.familyId, familyId))
+    ).map((o) => `${o.linkId}:${o.date}`),
+  );
+
+  for (const { row, dtend, linkId, date } of days) {
+    const tz = tzByLink.get(linkId);
+    if (!tz || date < firstAdjustableDay(tz)) continue;
+    out.set(row.id, {
+      date,
+      dayStart: wallTimeOf(row.dtstart, tz),
+      dayEnd: wallTimeOf(dtend, tz),
+      adjusted: overridden.has(`${linkId}:${date}`),
+    });
+  }
+  return out;
+}
+
+/**
+ * Why an event is incapable of carrying claimable tasks — the same exclusions
+ * task-gen applies, named so a client can explain them:
  *
  *  - `paused`: the member's `generatesFamilyTasks` is off (rules kept, gen off).
  *  - `busy_calendar`: an `fb:` free/busy firewall block — opaque availability
  *    from a `busy`-mode feed, never family logistics.
  *  - `claimed`: a `claimed_task` event, which *is* somebody's claim already
  *    (generating from it would echo the recursion).
+ *  - `skipped_by_rule`: the member's first matching task rule is a `none` rule
+ *    (`eventsSkippedByTaskRules`) — the family chose no tasks for it.
  *
  * Null means the event is eligible, so having no tasks is a dismissal or a
  * stale build rather than a rule — `POST /calendar-events/:id/tasks` fixes that.
@@ -950,10 +1061,12 @@ function taskIneligibleReason(e: {
   provenance: string;
   synthKey: string;
   generatesFamilyTasks: boolean;
-}): 'paused' | 'busy_calendar' | 'claimed' | null {
+  skippedByRule: boolean;
+}): 'paused' | 'busy_calendar' | 'claimed' | 'skipped_by_rule' | null {
   if (e.provenance === 'claimed_task') return 'claimed';
   if (e.synthKey.startsWith('fb:')) return 'busy_calendar';
   if (!e.generatesFamilyTasks) return 'paused';
+  if (e.skippedByRule) return 'skipped_by_rule';
   return null;
 }
 
@@ -969,8 +1082,8 @@ function taskIneligibleReason(e: {
  * task-gen over it, so whatever the member's task-rule pipeline says the event
  * should generate is what it ends up with.
  *
- * Rejects the three cases where having no tasks is the rule rather than a
- * mishap — see `taskIneligibleReason`.
+ * Rejects the cases where having no tasks is the rule rather than a mishap —
+ * see `taskIneligibleReason`.
  */
 taskRoutes.post('/calendar-events/:eventId/tasks', async (c) => {
   const db = getDb(c.env.DB);
@@ -1006,6 +1119,7 @@ taskRoutes.post('/calendar-events/:eventId/tasks', async (c) => {
     provenance: event.provenance,
     synthKey: event.synthKey,
     generatesFamilyTasks: member.generatesFamilyTasks,
+    skippedByRule: (await eventsSkippedByTaskRules(db, [event])).has(event.id),
   });
   if (reason) return c.json({ error: 'not_eligible', reason }, 409);
 
@@ -1084,6 +1198,108 @@ taskRoutes.post('/calendar-events/:eventId/travel-time', async (c) => {
     await db.select().from(calendarEvents).where(eq(calendarEvents.id, event.id)).limit(1)
   )[0]!;
   return c.json({ event: { id: updated.id, travelTimeOverrideMin: updated.travelTimeOverrideMin } });
+});
+
+/**
+ * The baseline day an event-scoped day-hours call addresses, with the checks
+ * both verbs share: the caller is a caretaker or an admin (a dependent with a
+ * login doesn't get to rewrite their own school day), the event is this
+ * family's unsplit `bl:` day on an exception feed, and that day hasn't passed
+ * where the school is.
+ *
+ * A day a resolved conflict has split (its row masked, `cf:` segments standing
+ * in) is refused: new hours move the day, the conflict service reopens any
+ * decided conflict whose events moved, and undoing the split releases a claim
+ * whose segment boundary no longer exists — so "change the hours" would quietly
+ * cost the family its conflict decision and its pickup. Reopen or dismiss the
+ * conflict first.
+ */
+async function loadBaselineDay(
+  c: Context<HonoEnv>,
+  db: ReturnType<typeof getDb>,
+  eventId: string,
+) {
+  const me = c.get('member');
+  if (!me.isCaretaker && !me.isAdmin) return { error: 'forbidden', status: 403 } as const;
+  const event = (
+    await db
+      .select({ synthKey: calendarEvents.synthKey, maskedAt: calendarEvents.maskedAt })
+      .from(calendarEvents)
+      .where(and(eq(calendarEvents.id, eventId), eq(calendarEvents.familyId, me.familyId)))
+      .limit(1)
+  )[0];
+  if (!event) return { error: 'not_found', status: 404 } as const;
+  if (event.synthKey.startsWith('cf:bl:') || (event.maskedAt != null && event.synthKey.startsWith('bl:'))) {
+    return { error: 'day_split_by_conflict', status: 409 } as const;
+  }
+  const day = parseBaselineKey(event.synthKey);
+  if (!day) return { error: 'not_a_baseline_day', status: 409 } as const;
+  const row = (
+    await db
+      .select({ feed: feeds })
+      .from(familyMemberFeeds)
+      .innerJoin(feeds, eq(feeds.id, familyMemberFeeds.feedId))
+      .where(
+        and(eq(familyMemberFeeds.id, day.linkId), eq(familyMemberFeeds.familyId, me.familyId)),
+      )
+      .limit(1)
+  )[0];
+  if (!row || row.feed.mode !== 'exception') {
+    return { error: 'not_a_baseline_day', status: 409 } as const;
+  }
+  if (day.date < firstAdjustableDay(row.feed.timezone ?? 'UTC')) {
+    return { error: 'day_in_past', status: 409 } as const;
+  }
+  return { familyId: me.familyId, linkId: day.linkId, date: day.date, feed: row.feed } as const;
+}
+
+/**
+ * Set one baseline day's hours, for that date only — "Tuesday I'm picking her
+ * up at 1:00" — without a calendar event (and the conflict it would raise)
+ * just to move the day's end. Takes the day's own event (not a split day's —
+ * see `loadBaselineDay`). The hours are wall clock in the feed's timezone and
+ * replace whatever the day
+ * would run (a `modify_day` rule, a dated change); setting them again replaces
+ * them. The feed resynthesizes at once: the `bl:` event keeps its key, so its
+ * drop-off/pickup are healed onto the new times — a claim stays claimed.
+ */
+taskRoutes.put('/calendar-events/:eventId/day-hours', async (c) => {
+  const parsed = SetBaselineDayHoursInput.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'invalid', issues: parsed.error.issues }, 400);
+  const { dayStart, dayEnd } = parsed.data;
+  // HH:MM strings compare correctly as text.
+  if (dayEnd <= dayStart) return c.json({ error: 'day_end_before_start' }, 400);
+
+  const db = getDb(c.env.DB);
+  const day = await loadBaselineDay(c, db, c.req.param('eventId'));
+  if ('error' in day) return c.json({ error: day.error }, day.status);
+
+  const override = (
+    await db
+      .insert(linkDayOverrides)
+      .values({ familyId: day.familyId, linkId: day.linkId, date: day.date, dayStart, dayEnd })
+      .onConflictDoUpdate({
+        target: [linkDayOverrides.linkId, linkDayOverrides.date],
+        set: { dayStart, dayEnd },
+      })
+      .returning()
+  )[0]!;
+  await resynthesizeFeed(c, db, day.feed);
+  return c.json({ override });
+});
+
+/** Put one baseline day back on its usual hours (drop its one-off). */
+taskRoutes.delete('/calendar-events/:eventId/day-hours', async (c) => {
+  const db = getDb(c.env.DB);
+  const day = await loadBaselineDay(c, db, c.req.param('eventId'));
+  if ('error' in day) return c.json({ error: day.error }, day.status);
+
+  const deleted = await db
+    .delete(linkDayOverrides)
+    .where(and(eq(linkDayOverrides.linkId, day.linkId), eq(linkDayOverrides.date, day.date)))
+    .returning({ id: linkDayOverrides.id });
+  if (deleted.length > 0) await resynthesizeFeed(c, db, day.feed);
+  return c.json({ ok: true, removed: deleted.length > 0 });
 });
 
 /**
