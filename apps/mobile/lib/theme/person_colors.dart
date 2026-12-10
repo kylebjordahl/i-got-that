@@ -46,6 +46,17 @@ Color personColorFor(String id, {String? hex}) {
   return AppColors.legacyPalette[_paletteIndexForId(id)];
 }
 
+/// The palette name for [c] (`Teal`), or `Custom` for an off-palette color.
+String colorName(Color c) {
+  final hex = hexFromColor(c);
+  for (var i = 0; i < AppColors.palette.length; i++) {
+    if (hexFromColor(AppColors.palette[i]) == hex) {
+      return AppColors.paletteNames[i];
+    }
+  }
+  return 'Custom';
+}
+
 /// Who already wears each color: uppercase `#RRGGBB` → their names, from each
 /// member's *resolved* color (an unsaved, id-derived one counts too). Pass
 /// [exceptId] to leave out the member being edited.

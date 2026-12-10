@@ -42,7 +42,10 @@ class _AddMemberSheet extends ConsumerStatefulWidget {
 
 class _AddMemberSheetState extends ConsumerState<_AddMemberSheet> {
   final _name = TextEditingController();
-  late Color _color;
+
+  /// The user's pick; until they make one, the default tracks the members
+  /// list (which may still be loading when the sheet opens).
+  Color? _picked;
   bool _isAdmin = false;
   bool _inviteToApp = false; // false = email delivery
   bool _busy = false;
@@ -53,16 +56,15 @@ class _AddMemberSheetState extends ConsumerState<_AddMemberSheet> {
   @override
   void initState() {
     super.initState();
-    _color = _firstFreeColor();
     _name.addListener(() => setState(() {}));
   }
 
   List<Member> get _members =>
       ref.read(membersProvider).valueOrNull ?? const <Member>[];
 
-  /// The least-worn palette color — never a hard-coded fallback, so a family
-  /// past 12 spreads out instead of piling onto one color.
-  Color _firstFreeColor() => leastUsedColor(_members);
+  /// The pick, else the least-worn palette color — never a hard-coded
+  /// fallback, so a family past 12 spreads out instead of piling onto one.
+  Color get _color => _picked ?? leastUsedColor(_members);
 
   @override
   void dispose() {
@@ -123,6 +125,7 @@ class _AddMemberSheetState extends ConsumerState<_AddMemberSheet> {
 
   @override
   Widget build(BuildContext context) {
+    ref.watch(membersProvider); // rebuild once members load (default + dimming)
     final name = _name.text.trim();
     return Container(
       constraints: BoxConstraints(
@@ -199,7 +202,7 @@ class _AddMemberSheetState extends ConsumerState<_AddMemberSheet> {
                         const SizedBox(height: 14),
                         ColorSwatchPicker(
                           selected: _color,
-                          onSelected: (c) => setState(() => _color = c),
+                          onSelected: (c) => setState(() => _picked = c),
                           takenBy: colorOwners(_members),
                         ),
                       ],

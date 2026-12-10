@@ -15,7 +15,7 @@ class ColorSwatchPicker extends StatelessWidget {
     this.takenBy = const {},
   });
 
-  /// Swatches per row.
+  /// Swatches per row, when the width allows.
   static const perRow = 6;
 
   /// The currently selected color (may be off-palette; still matched by hex).
@@ -34,24 +34,26 @@ class ColorSwatchPicker extends StatelessWidget {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        for (var start = 0; start < palette.length; start += perRow) ...[
-          if (start > 0) const SizedBox(height: 4),
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.center,
+        // Six to a row where there's room; narrower screens just wrap.
+        ConstrainedBox(
+          constraints: const BoxConstraints(
+            maxWidth: perRow * _slot + (perRow - 1) * _gap,
+          ),
+          child: Wrap(
+            spacing: _gap,
+            runSpacing: 4,
             children: [
-              for (final color in palette.skip(start).take(perRow)) ...[
-                if (color != palette[start]) const SizedBox(width: 2),
+              for (final (i, color) in palette.indexed)
                 _Swatch(
                   color: color,
+                  name: AppColors.paletteNames[i],
                   selected: hexFromColor(color) == selectedHex,
                   taken: takenBy.containsKey(hexFromColor(color)),
                   onTap: () => onSelected(color),
                 ),
-              ],
             ],
           ),
-        ],
+        ),
         if (sharedWith != null && sharedWith.isNotEmpty) ...[
           const SizedBox(height: 10),
           Text(
@@ -66,15 +68,22 @@ class ColorSwatchPicker extends StatelessWidget {
   }
 }
 
+/// Every swatch sits in the same slot (the ringed size), so selecting one
+/// doesn't shift its row.
+const double _slot = 44;
+const double _gap = 2;
+
 class _Swatch extends StatelessWidget {
   const _Swatch({
     required this.color,
+    required this.name,
     required this.selected,
     required this.taken,
     required this.onTap,
   });
 
   final Color color;
+  final String name;
   final bool selected;
   final bool taken;
   final VoidCallback onTap;
@@ -86,36 +95,34 @@ class _Swatch extends StatelessWidget {
       height: 34,
       decoration: BoxDecoration(color: color, shape: BoxShape.circle),
     );
-    // Every swatch sits in the same 44px slot (the ringed size), so selecting
-    // one doesn't shift its row.
-    if (selected) {
-      return Container(
-        key: ValueKey('swatch-${hexFromColor(color)}'),
-        width: 44,
-        height: 44,
-        padding: const EdgeInsets.all(3),
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: AppColors.card,
-          border: Border.all(color: color, width: 2),
-        ),
-        child: dot,
-      );
-    }
+    final Widget body = selected
+        ? Container(
+            width: _slot,
+            height: _slot,
+            padding: const EdgeInsets.all(3),
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: AppColors.card,
+              border: Border.all(color: color, width: 2),
+            ),
+            child: dot,
+          )
+        : SizedBox(
+            width: _slot,
+            height: _slot,
+            child: Center(
+              child: Opacity(opacity: taken ? 0.35 : 1, child: dot),
+            ),
+          );
     return Semantics(
       button: true,
-      label: taken ? 'Color in use' : 'Color',
+      selected: selected,
+      label: taken ? '$name, in use' : name,
       child: GestureDetector(
         key: ValueKey('swatch-${hexFromColor(color)}'),
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
-        child: SizedBox(
-          width: 44,
-          height: 44,
-          child: Center(
-            child: Opacity(opacity: taken ? 0.35 : 1, child: dot),
-          ),
-        ),
+        child: body,
       ),
     );
   }

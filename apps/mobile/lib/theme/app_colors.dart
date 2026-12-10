@@ -86,6 +86,22 @@ abstract final class AppColors {
     slate,
   ];
 
+  /// Display names for [palette], index for index.
+  static const paletteNames = <String>[
+    'Indigo',
+    'Blue',
+    'Green',
+    'Purple',
+    'Coral',
+    'Amber',
+    'Pink',
+    'Teal',
+    'Lime',
+    'Yellow',
+    'Sand',
+    'Slate',
+  ];
+
   /// The original 6 swatches. Members with no saved color derive theirs by
   /// hashing into *this* list, so growing [palette] doesn't repaint them.
   static const legacyPalette = <Color>[
