@@ -78,6 +78,9 @@ class _AddMemberSheetState extends ConsumerState<_AddMemberSheet> {
       setState(() => _error = 'A name is required');
       return;
     }
+    // Pin what's on screen: the default could move once the new member
+    // appears in a refreshed list mid-save.
+    final color = _color;
     setState(() {
       _busy = true;
       _error = null;
@@ -93,7 +96,7 @@ class _AddMemberSheetState extends ConsumerState<_AddMemberSheet> {
         isAdmin: !widget.isChild && _isAdmin,
       );
       final memberId = (res['member'] as Map<String, dynamic>)['id'] as String;
-      await api.updateMember(familyId, memberId, color: hexFromColor(_color));
+      await api.updateMember(familyId, memberId, color: hexFromColor(color));
 
       // Caretaker + "invite to app" → issue an invite and copy the link so the
       // second parent can join with ~one login.

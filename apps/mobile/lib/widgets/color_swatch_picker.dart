@@ -40,6 +40,7 @@ class ColorSwatchPicker extends StatelessWidget {
             maxWidth: perRow * _slot + (perRow - 1) * _gap,
           ),
           child: Wrap(
+            alignment: WrapAlignment.center,
             spacing: _gap,
             runSpacing: 4,
             children: [
