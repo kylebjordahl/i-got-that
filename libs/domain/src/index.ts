@@ -473,6 +473,64 @@ export type CreateExternalAccountInput = z.infer<typeof CreateExternalAccountInp
 export const HexColor = z.string().regex(/^#[0-9a-fA-F]{6}$/, 'must be a #RRGGBB hex color');
 export type HexColor = z.infer<typeof HexColor>;
 
+/**
+ * The member-color palette, in picker order. Mirrors `AppColors.palette` in the
+ * Flutter app — keep the two in step. The first six are the original swatches.
+ */
+export const MEMBER_COLOR_PALETTE = [
+  '#8E9BFF', // indigo
+  '#5FA8FF', // blue
+  '#4FD9A8', // green
+  '#C08CFF', // purple
+  '#FF7A6B', // coral
+  '#E8A44D', // amber
+  '#FF85C8', // pink
+  '#3CCFD6', // teal
+  '#B4E05C', // lime
+  '#F5D65B', // yellow
+  '#D4B896', // sand
+  '#A3B4C9', // slate
+] as const;
+
+/**
+ * The color a member with no saved color is shown in: a hash of their id into
+ * the original six swatches. Mirrors `personColor` in the Flutter app's
+ * `person_colors.dart` — keep the two in step.
+ */
+export function derivedMemberColor(memberId: string): string {
+  let hash = 0;
+  for (let i = 0; i < memberId.length; i++) {
+    // Same as Dart's `(hash * 31 + unit) & 0x7fffffff` on a 64-bit int: only
+    // the low 31 bits survive, so 32-bit wraparound gives the same answer.
+    hash = (Math.imul(hash, 31) + memberId.charCodeAt(i)) & 0x7fffffff;
+  }
+  return MEMBER_COLOR_PALETTE[hash % 6]!;
+}
+
+/**
+ * The palette color worn by the fewest of `inUse` (hexes, any case; nulls are
+ * ignored). Ties go to the earliest in picker order, so a family under 12
+ * never repeats and a bigger one spreads out evenly.
+ */
+export function pickMemberColor(inUse: Iterable<string | null | undefined>): string {
+  const counts = new Map<string, number>();
+  for (const c of inUse) {
+    if (!c) continue;
+    const k = c.toUpperCase();
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  let best: string = MEMBER_COLOR_PALETTE[0];
+  let bestCount = Infinity;
+  for (const c of MEMBER_COLOR_PALETTE) {
+    const n = counts.get(c) ?? 0;
+    if (n < bestCount) {
+      best = c;
+      bestCount = n;
+    }
+  }
+  return best;
+}
+
 export const CreateFamilyMemberInput = z.object({
   relationName: z.string().min(1).max(64),
   isCaretaker: z.boolean().default(false),

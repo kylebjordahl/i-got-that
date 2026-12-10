@@ -42,7 +42,10 @@ class _AddMemberSheet extends ConsumerStatefulWidget {
 
 class _AddMemberSheetState extends ConsumerState<_AddMemberSheet> {
   final _name = TextEditingController();
-  late Color _color;
+
+  /// The user's pick; until they make one, the default tracks the members
+  /// list (which may still be loading when the sheet opens).
+  Color? _picked;
   bool _isAdmin = false;
   bool _inviteToApp = false; // false = email delivery
   bool _busy = false;
@@ -53,26 +56,15 @@ class _AddMemberSheetState extends ConsumerState<_AddMemberSheet> {
   @override
   void initState() {
     super.initState();
-    _color = _firstFreeColor();
     _name.addListener(() => setState(() {}));
   }
 
-  Color _firstFreeColor() {
-    final taken = _takenHexes();
-    for (final c in AppColors.palette) {
-      if (!taken.contains(hexFromColor(c))) return c;
-    }
-    return _accent;
-  }
+  List<Member> get _members =>
+      ref.read(membersProvider).valueOrNull ?? const <Member>[];
 
-  Set<String> _takenHexes() {
-    final members = ref.read(membersProvider).valueOrNull ?? const <Member>[];
-    return {
-      for (final m in members)
-        if (m.color != null && m.color!.isNotEmpty)
-          hexFromColor(colorFromHex(m.color!)),
-    };
-  }
+  /// The pick, else the least-worn palette color — never a hard-coded
+  /// fallback, so a family past 12 spreads out instead of piling onto one.
+  Color get _color => _picked ?? leastUsedColor(_members);
 
   @override
   void dispose() {
@@ -86,6 +78,9 @@ class _AddMemberSheetState extends ConsumerState<_AddMemberSheet> {
       setState(() => _error = 'A name is required');
       return;
     }
+    // Pin what's on screen: the default could move once the new member
+    // appears in a refreshed list mid-save.
+    final color = _color;
     setState(() {
       _busy = true;
       _error = null;
@@ -101,7 +96,7 @@ class _AddMemberSheetState extends ConsumerState<_AddMemberSheet> {
         isAdmin: !widget.isChild && _isAdmin,
       );
       final memberId = (res['member'] as Map<String, dynamic>)['id'] as String;
-      await api.updateMember(familyId, memberId, color: hexFromColor(_color));
+      await api.updateMember(familyId, memberId, color: hexFromColor(color));
 
       // Caretaker + "invite to app" → issue an invite and copy the link so the
       // second parent can join with ~one login.
@@ -133,6 +128,7 @@ class _AddMemberSheetState extends ConsumerState<_AddMemberSheet> {
 
   @override
   Widget build(BuildContext context) {
+    ref.watch(membersProvider); // rebuild once members load (default + dimming)
     final name = _name.text.trim();
     return Container(
       constraints: BoxConstraints(
@@ -209,8 +205,8 @@ class _AddMemberSheetState extends ConsumerState<_AddMemberSheet> {
                         const SizedBox(height: 14),
                         ColorSwatchPicker(
                           selected: _color,
-                          onSelected: (c) => setState(() => _color = c),
-                          takenHex: _takenHexes(),
+                          onSelected: (c) => setState(() => _picked = c),
+                          takenBy: colorOwners(_members),
                         ),
                       ],
                     ),

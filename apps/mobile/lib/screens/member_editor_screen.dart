@@ -90,11 +90,7 @@ class _MemberEditorState extends ConsumerState<_MemberEditor> {
     final members = ref.watch(membersProvider).valueOrNull ?? const <Member>[];
     final isAdmin =
         ref.watch(currentMemberProvider).valueOrNull?.isAdmin ?? false;
-    final taken = <String>{
-      for (final m in members)
-        if (m.id != widget.member.id && m.color != null && m.color!.isNotEmpty)
-          hexFromColor(colorFromHex(m.color!)),
-    };
+    final taken = colorOwners(members, exceptId: widget.member.id);
 
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(22, 18, 22, 22),
@@ -136,7 +132,7 @@ class _MemberEditorState extends ConsumerState<_MemberEditor> {
           const SizedBox(height: 10),
           ColorSwatchPicker(
             selected: _color,
-            takenHex: taken,
+            takenBy: taken,
             onSelected: (c) => setState(() => _color = c),
           ),
           if (isAdmin) ...[

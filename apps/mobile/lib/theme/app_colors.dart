@@ -59,8 +59,59 @@ abstract final class AppColors {
   /// Now-line / live indicator.
   static const nowLine = Color(0xFFFF5A5F);
 
-  /// The 6-swatch member-color palette, in picker order.
-  static const palette = <Color>[indigo, blue, green, purple, coral, amber];
+  // Member-only swatches (no UI meaning of their own). Each is at least as
+  // far (OKLab) from its nearest neighbour as indigo is from blue, and keeps
+  // >= 7:1 contrast with the dark avatar initial.
+  static const pink = Color(0xFFFF85C8);
+  static const teal = Color(0xFF3CCFD6);
+  static const lime = Color(0xFFB4E05C);
+  static const yellow = Color(0xFFF5D65B);
+  static const sand = Color(0xFFD4B896);
+  static const slate = Color(0xFFA3B4C9);
+
+  /// The 12-swatch member-color palette, in picker order. Mirrors
+  /// `MEMBER_COLOR_PALETTE` in `libs/domain` (the server assigns from it).
+  static const palette = <Color>[
+    indigo,
+    blue,
+    green,
+    purple,
+    coral,
+    amber,
+    pink,
+    teal,
+    lime,
+    yellow,
+    sand,
+    slate,
+  ];
+
+  /// Display names for [palette], index for index.
+  static const paletteNames = <String>[
+    'Indigo',
+    'Blue',
+    'Green',
+    'Purple',
+    'Coral',
+    'Amber',
+    'Pink',
+    'Teal',
+    'Lime',
+    'Yellow',
+    'Sand',
+    'Slate',
+  ];
+
+  /// The original 6 swatches. Members with no saved color derive theirs by
+  /// hashing into *this* list, so growing [palette] doesn't repaint them.
+  static const legacyPalette = <Color>[
+    indigo,
+    blue,
+    green,
+    purple,
+    coral,
+    amber,
+  ];
 
   // --- Gradients ---------------------------------------------------------
   /// Elevated profile-header card.

@@ -19,6 +19,7 @@ import {
   env,
   waitOnExecutionContext,
 } from 'cloudflare:test';
+import { derivedMemberColor, MEMBER_COLOR_PALETTE } from '@igt/domain';
 import { describe, expect, it } from 'vitest';
 import app from '../src/index.js';
 import { sha256hex } from '../src/lib/crypto.js';
@@ -341,6 +342,61 @@ describe('member editing & permissions', () => {
       patch(bob.token, { color: 'purple' }),
     );
     expect(bad.status).toBe(400);
+  });
+
+  it('saves a distinct palette color for each new member, then spreads out once all 12 are used', async () => {
+    const alice = await login('memcolor-alice@example.com');
+    const fam = await call('/families', authed(alice.token, { name: 'Big Fam' }));
+    const created = (await fam.json()) as { family: { id: string }; member: { id: string; color: string | null } };
+    const familyId = created.family.id;
+    // The creator is saved with the first swatch.
+    expect(created.member.color).toBe(MEMBER_COLOR_PALETTE[0]);
+
+    const add = async (body: Record<string, unknown>) => {
+      const res = await call(`/families/${familyId}/members`, authed(alice.token, { relationName: 'kid', ...body }));
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { member: { id: string; color: string | null } }).member;
+    };
+
+    // An explicit color is kept as given.
+    const pinned = await add({ color: '#123456' });
+    expect(pinned.color).toBe('#123456');
+
+    // The next 11 take the rest of the palette, in order, with no repeats.
+    const colors: (string | null)[] = [];
+    for (let i = 0; i < 11; i++) colors.push((await add({})).color);
+    expect(colors).toEqual(MEMBER_COLOR_PALETTE.slice(1));
+
+    // The 13th (12 palette members + the pinned one) wraps to the least-used,
+    // earliest swatch rather than a fixed default.
+    expect((await add({})).color).toBe(MEMBER_COLOR_PALETTE[0]);
+    expect((await add({})).color).toBe(MEMBER_COLOR_PALETTE[1]);
+  });
+
+  it('counts a member with no saved color by the color the app derives for them', async () => {
+    const alice = await login('memcolor-legacy@example.com');
+    const fam = await call('/families', authed(alice.token, { name: 'Legacy Fam' }));
+    const familyId = ((await fam.json()) as { family: { id: string } }).family.id;
+    const db = getDb(env.DB);
+    // A pre-existing member from before colors were saved at creation.
+    const legacy = (
+      await db
+        .insert(familyMembers)
+        .values({ familyId, relationName: 'old', isCaretaker: false, isAdmin: false, requiresCaretaker: true, color: null })
+        .returning()
+    )[0]!;
+    const derived = derivedMemberColor(legacy.id);
+
+    // The legacy member may happen to derive the creator's color.
+    const seen = new Set<string>([MEMBER_COLOR_PALETTE[0], derived]);
+    const toAdd = 12 - seen.size;
+    for (let i = 0; i < toAdd; i++) {
+      const res = await call(`/families/${familyId}/members`, authed(alice.token, { relationName: `k${i}` }));
+      const color = ((await res.json()) as { member: { color: string } }).member.color;
+      expect(seen.has(color)).toBe(false);
+      seen.add(color);
+    }
+    expect(seen.size).toBe(12);
   });
 
   it('lets a member set (and clear) their own home address', async () => {

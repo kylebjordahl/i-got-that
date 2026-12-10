@@ -9,6 +9,7 @@ import 'package:caretaker_app/screens/email_outputs_section.dart';
 import 'package:caretaker_app/screens/home_screen.dart';
 import 'package:caretaker_app/screens/member_detail_screen.dart';
 import 'package:caretaker_app/screens/me_screen.dart';
+import 'package:caretaker_app/screens/member_editor_screen.dart';
 import 'package:caretaker_app/screens/notification_schedule_screen.dart';
 import 'package:caretaker_app/screens/task_rule_matches_screen.dart';
 import 'package:caretaker_app/screens/task_rules_screen.dart';
@@ -16,7 +17,9 @@ import 'package:caretaker_app/services/push.dart';
 import 'package:caretaker_app/state/auth.dart';
 import 'package:caretaker_app/state/family.dart';
 import 'package:caretaker_app/state/notifications.dart';
+import 'package:caretaker_app/theme/app_colors.dart';
 import 'package:caretaker_app/theme/app_theme.dart';
+import 'package:caretaker_app/theme/person_colors.dart';
 import 'package:caretaker_app/widgets/task_row.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
@@ -151,6 +154,71 @@ void main() {
     await tester.tap(find.text('Add rule'));
     await tester.pumpAndSettle();
     await capture(tester, key, '02-assignment-rule-sheet');
+  });
+
+  testWidgets('render the 12-color member picker in a 13-member family', (
+    tester,
+  ) async {
+    if (outDir == null) return; // no-op unless explicitly requested
+    await loadFonts();
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(400, 860);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    const names = ['Dad', 'Mom', 'Ava', 'Leo', 'Mia', 'Sam', 'Grandma'];
+    const more = ['Nanny', 'Uncle J', 'Theo', 'Ivy', 'Aunt K'];
+    final big = [
+      for (final (i, n) in [...names, ...more].indexed)
+        m(
+          'b$i',
+          n,
+          caretaker: i < 2,
+          child: i >= 2,
+          color: hexFromColor(AppColors.palette[i]),
+        ),
+      // The 13th shares a color: Grandma's pink.
+      m('b12', 'Cousin', child: true, color: '#FF85C8'),
+    ];
+
+    final key = GlobalKey();
+    for (final (who, shot) in [
+      (big[7], '13-member-editor-unique'),
+      (big[12], '14-member-editor-shared'),
+    ]) {
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            membersProvider.overrideWith((ref) async => big),
+            currentMemberProvider.overrideWith((ref) async => big.first),
+          ],
+          child: RepaintBoundary(
+            key: key,
+            child: MaterialApp(
+              key: ValueKey(shot),
+              debugShowCheckedModeBanner: false,
+              theme: ThemeData.dark(
+                useMaterial3: true,
+              ).copyWith(scaffoldBackgroundColor: const Color(0xFF15121B)),
+              home: Consumer(
+                builder: (context, ref, _) => Scaffold(
+                  body: Center(
+                    child: TextButton(
+                      onPressed: () => showMemberEditor(context, ref, who),
+                      child: const Text('open'),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      await capture(tester, key, shot);
+    }
   });
 
   testWidgets("render a school day's hours on its sheet", (tester) async {

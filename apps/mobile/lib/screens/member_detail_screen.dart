@@ -69,7 +69,7 @@ class MemberDetailScreen extends ConsumerWidget {
                       size: 54,
                     ),
                     name: member.relationName,
-                    subtitle: '$grouping · ● ${_colorName(color)}',
+                    subtitle: '$grouping · ● ${colorName(color)}',
                     onEdit: (isAdmin || isSelf)
                         ? () => showMemberEditor(context, ref, member)
                         : null,
@@ -126,19 +126,6 @@ class MemberDetailScreen extends ConsumerWidget {
         ),
       ),
     );
-  }
-
-  String _colorName(Color c) {
-    final hex = hexFromColor(c).toUpperCase();
-    return switch (hex) {
-      '#8E9BFF' => 'Indigo',
-      '#66B4FF' => 'Blue',
-      '#4FD9A8' => 'Green',
-      '#C08CFF' => 'Purple',
-      '#FF7A6B' => 'Coral',
-      '#E8A44D' => 'Amber',
-      _ => 'Custom',
-    };
   }
 
   Future<void> _confirmRemove(

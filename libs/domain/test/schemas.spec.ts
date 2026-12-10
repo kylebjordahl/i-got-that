@@ -4,6 +4,9 @@ import {
   CreateLinkRuleInput,
   CreateFeedInput,
   CreateTaskRuleInput,
+  derivedMemberColor,
+  MEMBER_COLOR_PALETTE,
+  pickMemberColor,
   parseEcmaRegex,
   ResolvePendingDecisionInput,
   SetTaskDefaultInput,
@@ -198,5 +201,29 @@ describe('domain schemas', () => {
     expect(
       CreateAssignmentRuleInput.safeParse({ ownerMemberId: 'm1', weekdayMask: 255 }).success,
     ).toBe(false);
+  });
+});
+
+describe('member colors', () => {
+  it('has 12 distinct, valid swatches', () => {
+    expect(new Set(MEMBER_COLOR_PALETTE).size).toBe(12);
+    for (const c of MEMBER_COLOR_PALETTE) expect(c).toMatch(/^#[0-9A-F]{6}$/);
+  });
+
+  it('picks the least-used swatch, earliest first, ignoring case and nulls', () => {
+    expect(pickMemberColor([])).toBe('#8E9BFF');
+    expect(pickMemberColor(['#8e9bff', null, undefined])).toBe('#5FA8FF');
+    expect(pickMemberColor([...MEMBER_COLOR_PALETTE])).toBe('#8E9BFF');
+    expect(pickMemberColor([...MEMBER_COLOR_PALETTE, '#8E9BFF'])).toBe('#5FA8FF');
+    // Off-palette colors don't take a swatch.
+    expect(pickMemberColor(['#123456'])).toBe('#8E9BFF');
+  });
+
+  it('derives a no-color member\'s swatch the same way the app does', () => {
+    // Expected values computed with the Dart `personColor` hash.
+    expect(derivedMemberColor('dad')).toBe('#C08CFF');
+    expect(derivedMemberColor('0b8f9c2e-5d1a-4c3e-9f7b-2a6d8e4c1f30')).toBe('#8E9BFF');
+    expect(derivedMemberColor('a')).toBe('#5FA8FF');
+    expect(derivedMemberColor('mom')).toBe('#E8A44D');
   });
 });
