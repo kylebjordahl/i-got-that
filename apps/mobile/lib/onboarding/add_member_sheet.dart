@@ -57,22 +57,12 @@ class _AddMemberSheetState extends ConsumerState<_AddMemberSheet> {
     _name.addListener(() => setState(() {}));
   }
 
-  Color _firstFreeColor() {
-    final taken = _takenHexes();
-    for (final c in AppColors.palette) {
-      if (!taken.contains(hexFromColor(c))) return c;
-    }
-    return _accent;
-  }
+  List<Member> get _members =>
+      ref.read(membersProvider).valueOrNull ?? const <Member>[];
 
-  Set<String> _takenHexes() {
-    final members = ref.read(membersProvider).valueOrNull ?? const <Member>[];
-    return {
-      for (final m in members)
-        if (m.color != null && m.color!.isNotEmpty)
-          hexFromColor(colorFromHex(m.color!)),
-    };
-  }
+  /// The least-worn palette color — never a hard-coded fallback, so a family
+  /// past 12 spreads out instead of piling onto one color.
+  Color _firstFreeColor() => leastUsedColor(_members);
 
   @override
   void dispose() {
@@ -210,7 +200,7 @@ class _AddMemberSheetState extends ConsumerState<_AddMemberSheet> {
                         ColorSwatchPicker(
                           selected: _color,
                           onSelected: (c) => setState(() => _color = c),
-                          takenHex: _takenHexes(),
+                          takenBy: colorOwners(_members),
                         ),
                       ],
                     ),

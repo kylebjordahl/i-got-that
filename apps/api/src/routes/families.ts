@@ -2,6 +2,8 @@ import { and, eq, families, familyMembers, getDb } from '@igt/db';
 import {
   CreateFamilyInput,
   CreateFamilyMemberInput,
+  derivedMemberColor,
+  pickMemberColor,
   UpdateFamilyInput,
   UpdateFamilyMemberInput,
 } from '@igt/domain';
@@ -58,6 +60,18 @@ familyRoutes.route('/:familyId', taskRuleRoutes);
 familyRoutes.route('/:familyId', assignmentRuleRoutes);
 
 /**
+ * The least-worn palette color in a family, counting members with no saved
+ * color by the color the app derives for them.
+ */
+async function nextMemberColor(db: ReturnType<typeof getDb>, familyId: string): Promise<string> {
+  const rows = await db
+    .select({ id: familyMembers.id, color: familyMembers.color })
+    .from(familyMembers)
+    .where(eq(familyMembers.familyId, familyId));
+  return pickMemberColor(rows.map((r) => r.color ?? derivedMemberColor(r.id)));
+}
+
+/**
  * Create a family and seed the creator as an admin caretaker. (Prototype:
  * open creation; v1.1 gates this behind operator-issued `new_family` invites.)
  */
@@ -83,6 +97,7 @@ familyRoutes.post('/', async (c) => {
         isAdmin: true,
         requiresCaretaker: false,
         generatesFamilyTasks: defaultGeneratesFamilyTasks(true),
+        color: pickMemberColor([]),
       })
       .returning()
   )[0]!;
@@ -196,7 +211,9 @@ familyRoutes.post(
           generatesFamilyTasks:
             parsed.data.generatesFamilyTasks ??
             defaultGeneratesFamilyTasks(parsed.data.isCaretaker),
-          color: parsed.data.color ?? null,
+          // Saved at creation so a member's color is never left to the
+          // client-side hash (which only knows six colors).
+          color: parsed.data.color ?? (await nextMemberColor(db, c.req.param('familyId'))),
         })
         .returning()
     )[0]!;
