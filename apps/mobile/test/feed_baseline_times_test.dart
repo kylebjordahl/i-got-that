@@ -123,26 +123,80 @@ void main() {
     ],
     child: MaterialApp(
       theme: buildAppTheme(),
-      home: Builder(
-        builder: (context) => Scaffold(
-          body: Center(
-            child: TextButton(
-              onPressed: () => Navigator.of(context).push(
-                MaterialPageRoute<void>(
-                  builder: (_) => FeedBaselineScreen(
-                    member: member,
-                    feed: f,
-                    existingLink: link,
+      // An inner content Navigator under MaterialApp's, as in `_AuthedRoot`
+      // (main.dart): the screen is pushed on the inner one while dialogs land
+      // on the outer one, which is what makes `dialogContext` matter.
+      home: Navigator(
+        onGenerateRoute: (_) => MaterialPageRoute<void>(
+          builder: (context) => Scaffold(
+            body: Center(
+              child: TextButton(
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => FeedBaselineScreen(
+                      member: member,
+                      feed: f,
+                      existingLink: link,
+                    ),
                   ),
                 ),
+                child: const Text('open'),
               ),
-              child: const Text('open'),
             ),
           ),
         ),
       ),
     ),
   );
+
+  testWidgets('the save bar steps aside while the keyboard is up', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetViewInsets);
+
+    await tester.pumpWidget(harness(_RecordingApiClient(), feed));
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    expect(find.text('Baseline saved'), findsOneWidget);
+
+    // Typing in the location field: the bar would otherwise float mid-screen
+    // over the field itself.
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    await tester.pumpAndSettle();
+    expect(find.text('Baseline saved'), findsNothing);
+
+    tester.view.resetViewInsets();
+    await tester.pumpAndSettle();
+    expect(find.text('Baseline saved'), findsOneWidget);
+  });
+
+  testWidgets('a busy feed\'s bar is about its location, not a baseline', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(420, 1400);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final busy = FeedItem(
+      id: 'f3',
+      kind: 'google_busy',
+      mode: 'busy',
+      sourceCalendarName: 'Work',
+    );
+    await tester.pumpWidget(harness(_RecordingApiClient(), busy));
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    expect(find.text('Location saved'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), 'The office');
+    await tester.pumpAndSettle();
+    expect(find.text('Unsaved location changes'), findsOneWidget);
+  });
 
   testWidgets('the save bar stays on screen below a long form', (tester) async {
     // A phone-sized screen: the rule pipeline pushes the end of the list well

@@ -708,7 +708,7 @@ void main() {
       await capture(
         tester,
         key,
-        dirty ? '11-feed-setup-unsaved' : '10-feed-setup-saved',
+        dirty ? '16-feed-setup-unsaved' : '15-feed-setup-saved',
       );
     }
   });

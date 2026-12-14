@@ -47,6 +47,10 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
   TimeOfDay _dayEnd = const TimeOfDay(hour: 14, minute: 45);
   GeoLocation? _locationGeo;
   bool _busy = false;
+
+  /// Only [_save] in flight — the save bar's spinner. [_busy] also covers
+  /// rename, mode and routing, which the bar has nothing to do with.
+  bool _saving = false;
   String? _error;
 
   bool get _isException => _feed.isException;
@@ -76,7 +80,15 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
 
   static bool _sameGeo(GeoLocation? a, GeoLocation? b) => a == null || b == null
       ? a == b
-      : a.lat == b.lat && a.lon == b.lon && a.title == b.title;
+      : a.lat == b.lat &&
+            a.lon == b.lon &&
+            a.title == b.title &&
+            a.address == b.address &&
+            a.radius == b.radius;
+
+  /// What Save covers, for the save bar and the discard prompt: a busy feed
+  /// has no baseline, only its location.
+  String get _saveSubject => _isException ? 'baseline' : 'location';
 
   @override
   void initState() {
@@ -210,6 +222,7 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
   Future<void> _save() async {
     setState(() {
       _busy = true;
+      _saving = true;
       _error = null;
     });
     try {
@@ -235,7 +248,12 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
     } catch (e) {
       setState(() => _error = '$e');
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _saving = false;
+        });
+      }
     }
   }
 
@@ -288,17 +306,21 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
     }
   }
 
-  /// Back with unsaved baseline edits asks first, so leaving can't silently
-  /// drop them. `Navigator.pop` (below) bypasses [PopScope], `maybePop` and
-  /// the system back gesture don't.
+  /// The header's back button with unsaved edits asks first, so leaving
+  /// can't silently drop them. Only `maybePop` reaches this: on iOS the swipe
+  /// back is just disabled while dirty, and Android's system back goes to the
+  /// outer Navigator, which has no `NavigatorPopHandler` for the inner one this
+  /// screen is on — nor do the nav pill's tabs, which `popUntil`. The
+  /// `Navigator.pop` below (and [_save]/[_unlink]'s) bypasses [PopScope].
   Future<void> _confirmDiscard() async {
     final discard = await showDialog<bool>(
       context: context,
       // `dialogContext`: see [_unlink] for why this screen's context won't do.
       builder: (dialogContext) => AlertDialog(
         title: const Text('Discard changes?'),
-        content: const Text(
-          "Your baseline edits haven't been saved. Leave without saving them?",
+        content: Text(
+          "Your $_saveSubject edits haven't been saved. "
+          'Leave without saving them?',
         ),
         actions: [
           TextButton(
@@ -319,11 +341,16 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
   @override
   Widget build(BuildContext context) {
     final dirty = _dirty;
-    final showSaveBar = _hasSaveableFields;
+    // Hidden while the keyboard is up: the body has already shrunk to above
+    // the nav pill then, so the bar would float mid-screen over the very
+    // field being typed in. It's back as soon as the keyboard closes.
+    final showSaveBar =
+        _hasSaveableFields && MediaQuery.viewInsetsOf(context).bottom == 0;
     return PopScope(
       canPop: !dirty,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) _confirmDiscard();
+        // A save in flight pops the screen itself when it lands.
+        if (!didPop && !_saving) _confirmDiscard();
       },
       child: Scaffold(
         body: SafeArea(
@@ -345,7 +372,12 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
                   // Just above the floating nav pill (it's outside this
                   // Scaffold, so the SafeArea above already covers its inset).
                   bottom: kBottomNavClearance + 10,
-                  child: _SaveBar(dirty: dirty, busy: _busy, onSave: _save),
+                  child: _SaveBar(
+                    subject: _saveSubject,
+                    dirty: dirty,
+                    saving: _saving,
+                    onSave: _busy ? null : _save,
+                  ),
                 ),
             ],
           ),
@@ -559,13 +591,19 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
 /// saves as you go and only the baseline/location fields don't.
 class _SaveBar extends StatelessWidget {
   const _SaveBar({
+    required this.subject,
     required this.dirty,
-    required this.busy,
+    required this.saving,
     required this.onSave,
   });
+
+  /// What Save covers: "baseline" or "location".
+  final String subject;
   final bool dirty;
-  final bool busy;
-  final VoidCallback onSave;
+  final bool saving;
+
+  /// Null while another request on the screen is running.
+  final VoidCallback? onSave;
 
   @override
   Widget build(BuildContext context) {
@@ -597,7 +635,9 @@ class _SaveBar extends StatelessWidget {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              dirty ? 'Unsaved baseline changes' : 'Baseline saved',
+              dirty
+                  ? 'Unsaved $subject changes'
+                  : '${subject[0].toUpperCase()}${subject.substring(1)} saved',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: font(
@@ -613,9 +653,9 @@ class _SaveBar extends StatelessWidget {
             width: 108,
             child: _PrimaryButton(
               label: 'Save',
-              busy: busy,
+              busy: saving,
               height: 40,
-              onPressed: dirty && !busy ? onSave : null,
+              onPressed: dirty && !saving ? onSave : null,
             ),
           ),
         ],
