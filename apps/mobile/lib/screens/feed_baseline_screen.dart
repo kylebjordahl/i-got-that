@@ -51,6 +51,33 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
 
   bool get _isException => _feed.isException;
 
+  /// The fields "Save" writes are only the baseline (exception feeds) and the
+  /// location (exception and busy feeds). Everything else on this screen —
+  /// mode, routing, rename, rules, baseline changes, absence notices — saves
+  /// the moment it's changed, so a standard feed has nothing to save at all.
+  bool get _hasSaveableFields => _isException || _feed.isBusy;
+
+  /// Unsaved edits to the fields above, compared with what the link stores.
+  /// An exception feed whose baseline was never stored counts as unsaved: a
+  /// null weekday mask synthesizes no baseline days.
+  bool get _dirty {
+    if (!_hasSaveableFields) return false;
+    final ex = widget.existingLink;
+    final location = _location.text.trim();
+    if (location != (ex.location ?? '').trim()) return true;
+    if (location.isNotEmpty && !_sameGeo(_locationGeo, ex.locationGeo)) {
+      return true;
+    }
+    if (!_isException) return false;
+    return _weekdayMask != ex.weekdayMask ||
+        _dayStart != parseClockTime(ex.dayStart) ||
+        _dayEnd != parseClockTime(ex.dayEnd);
+  }
+
+  static bool _sameGeo(GeoLocation? a, GeoLocation? b) => a == null || b == null
+      ? a == b
+      : a.lat == b.lat && a.lon == b.lon && a.title == b.title;
+
   @override
   void initState() {
     super.initState();
@@ -261,225 +288,337 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
     }
   }
 
+  /// Back with unsaved baseline edits asks first, so leaving can't silently
+  /// drop them. `Navigator.pop` (below) bypasses [PopScope], `maybePop` and
+  /// the system back gesture don't.
+  Future<void> _confirmDiscard() async {
+    final discard = await showDialog<bool>(
+      context: context,
+      // `dialogContext`: see [_unlink] for why this screen's context won't do.
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Discard changes?'),
+        content: const Text(
+          "Your baseline edits haven't been saved. Leave without saving them?",
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Keep editing'),
+          ),
+          PillButton(
+            label: 'Discard',
+            variant: PillVariant.white,
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+          ),
+        ],
+      ),
+    );
+    if (discard == true && mounted) Navigator.of(context).pop();
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(22, 12, 22, 18),
-              child: SubPageHeader(title: 'Feed setup'),
-            ),
-            Expanded(
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(22, 0, 22, 150),
+    final dirty = _dirty;
+    final showSaveBar = _hasSaveableFields;
+    return PopScope(
+      canPop: !dirty,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _confirmDiscard();
+      },
+      child: Scaffold(
+        body: SafeArea(
+          child: Stack(
+            children: [
+              Column(
                 children: [
-                  const SectionEyebrow('Feed source'),
-                  const SizedBox(height: 12),
-                  AppCard(
-                    child: SettingRow(
-                      icon: _feed.kind == 'ics'
-                          ? Icons.rss_feed_rounded
-                          : Icons.calendar_month_rounded,
-                      iconColor: AppColors.feedBlue,
-                      title: _feed.displayName,
-                      subtitle: _feed.sourceLabel,
-                      trailing: const Icon(
-                        Icons.edit_rounded,
-                        size: 18,
-                        color: AppColors.textMuted,
-                      ),
-                      onTap: _busy ? null : _renameFeed,
-                    ),
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(22, 12, 22, 18),
+                    child: SubPageHeader(title: 'Feed setup'),
                   ),
-                  const SizedBox(height: 24),
-                  const SectionEyebrow('Feed type'),
-                  const SizedBox(height: 8),
-                  if (_feed.isBusy) ...[
-                    // Busy feeds can't change mode (the server refuses:
-                    // interval-keyed data is incompatible with the other
-                    // pipelines) — recreate the feed instead.
-                    Text(
-                      'Busy-only: opaque availability blocks read via Google '
-                      'free/busy — event details never leave the source '
-                      'calendar. The type is fixed; to change it, remove this '
-                      'feed and set up a new one.',
-                      style: AppText.subtitle,
-                    ),
-                    const SizedBox(height: 24),
-                    const SectionEyebrow(
-                      'Where this time is spent',
-                      color: AppColors.purple,
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      'Optional, and yours to state — nothing about place ever '
-                      'comes out of the source calendar. Pick a place and these '
-                      'blocks show it, and a drop-off or pickup that follows one '
-                      'gets its travel time measured from here.',
-                      style: AppText.subtitle,
-                    ),
-                    const SizedBox(height: 12),
-                    AppCard(
-                      child: LocationPickerField(
-                        controller: _location,
-                        geo: _locationGeo,
-                        geocoder: ref.watch(geocoderProvider),
-                        onChanged: (_, geo) =>
-                            setState(() => _locationGeo = geo),
-                        label: 'Location',
-                        hint: 'e.g. the office',
-                      ),
-                    ),
-                  ] else ...[
-                    Text(
-                      'Exception-only feeds are empty on normal days and carry only '
-                      'deviations; normal days come from the baseline below.',
-                      style: AppText.subtitle,
-                    ),
-                    const SizedBox(height: 12),
-                    _Segmented(
-                      options: const [
-                        ('standard', 'Standard'),
-                        ('exception', 'Exception-only'),
-                      ],
-                      value: _feed.mode,
-                      activeColor: _isException
-                          ? AppColors.amber
-                          : AppColors.indigo,
-                      onChanged: _busy ? null : _setMode,
-                    ),
-                  ],
-                  if (_isException) ...[
-                    const SizedBox(height: 24),
-                    const SectionEyebrow(
-                      'Baseline — the normal school day',
-                      color: AppColors.amber,
-                    ),
-                    const SizedBox(height: 12),
-                    AppCard(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 8,
-                            children: [
-                              for (var i = 0; i < 7; i++)
-                                _DayChip(
-                                  label: _weekdayLabels[i],
-                                  selected: _weekdays.contains(i),
-                                  onTap: () => setState(
-                                    () => _weekdays.contains(i)
-                                        ? _weekdays.remove(i)
-                                        : _weekdays.add(i),
-                                  ),
-                                ),
-                            ],
-                          ),
-                          const SizedBox(height: 16),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: ClockTimePickerField(
-                                  label: 'Day starts',
-                                  value: _dayStart,
-                                  onChanged: (t) =>
-                                      setState(() => _dayStart = t),
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: ClockTimePickerField(
-                                  label: 'Day ends',
-                                  value: _dayEnd,
-                                  onChanged: (t) => setState(() => _dayEnd = t),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 14),
-                          LocationPickerField(
-                            controller: _location,
-                            geo: _locationGeo,
-                            geocoder: ref.watch(geocoderProvider),
-                            onChanged: (_, geo) =>
-                                setState(() => _locationGeo = geo),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    _BaselineChanges(feed: _feed, link: widget.existingLink),
-                    AbsenceNoticeSettingsCard(
-                      feed: _feed,
-                      link: widget.existingLink,
-                      member: widget.member,
-                    ),
-                    const SizedBox(height: 24),
-                    _OverridePipeline(
-                      feed: _feed,
-                      link: widget.existingLink,
-                      member: widget.member,
-                    ),
-                  ] else if (!_feed.isBusy) ...[
-                    const SizedBox(height: 24),
-                    const SectionEyebrow(
-                      'Shared family calendar',
-                      color: AppColors.green,
-                    ),
-                    const SizedBox(height: 12),
-                    AppCard(
-                      child: SwitchRow(
-                        icon: Icons.call_split_rounded,
-                        iconColor: AppColors.green,
-                        title: 'Route events per person',
-                        subtitle:
-                            'One calendar for the whole family — each person keeps '
-                            'only the events that are theirs. It’s a setting on the '
-                            'calendar itself, so it applies to everyone linked to it.',
-                        value: _feed.isRouted,
-                        onChanged: _busy ? null : _setRouted,
-                      ),
-                    ),
-                    if (_feed.isRouted) ...[
-                      const SizedBox(height: 24),
-                      _OverridePipeline(
-                        feed: _feed,
-                        link: widget.existingLink,
-                        member: widget.member,
-                      ),
-                    ] else ...[
-                      const SizedBox(height: 16),
-                      Text(
-                        'Off, this feed passes every event through to '
-                        '${widget.member.relationName} as-is. What tasks they generate '
-                        'is set in Task rules (Family logistics).',
-                        style: AppText.subtitle,
-                      ),
-                    ],
-                  ],
-                  if (_error != null) ...[
-                    const SizedBox(height: 16),
-                    Text(
-                      _error!,
-                      style: font(kBodyFont, 13, 500, color: AppColors.coral),
-                    ),
-                  ],
-                  const SizedBox(height: 28),
-                  _PrimaryButton(
-                    label: 'Save linked feed',
-                    busy: _busy,
-                    onPressed: _busy ? null : _save,
-                  ),
-                  const SizedBox(height: 12),
-                  _RemoveButton(label: 'Unlink feed', onTap: _unlink),
+                  Expanded(child: _buildForm(showSaveBar)),
                 ],
               ),
+              if (showSaveBar)
+                Positioned(
+                  left: 22,
+                  right: 22,
+                  // Just above the floating nav pill (it's outside this
+                  // Scaffold, so the SafeArea above already covers its inset).
+                  bottom: kBottomNavClearance + 10,
+                  child: _SaveBar(dirty: dirty, busy: _busy, onSave: _save),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildForm(bool showSaveBar) {
+    return ListView(
+      // Clear the nav pill, plus the pinned save bar when shown.
+      padding: EdgeInsets.fromLTRB(22, 0, 22, showSaveBar ? 220 : 150),
+      children: [
+        const SectionEyebrow('Feed source'),
+        const SizedBox(height: 12),
+        AppCard(
+          child: SettingRow(
+            icon: _feed.kind == 'ics'
+                ? Icons.rss_feed_rounded
+                : Icons.calendar_month_rounded,
+            iconColor: AppColors.feedBlue,
+            title: _feed.displayName,
+            subtitle: _feed.sourceLabel,
+            trailing: const Icon(
+              Icons.edit_rounded,
+              size: 18,
+              color: AppColors.textMuted,
+            ),
+            onTap: _busy ? null : _renameFeed,
+          ),
+        ),
+        const SizedBox(height: 24),
+        const SectionEyebrow('Feed type'),
+        const SizedBox(height: 8),
+        if (_feed.isBusy) ...[
+          // Busy feeds can't change mode (the server refuses:
+          // interval-keyed data is incompatible with the other
+          // pipelines) — recreate the feed instead.
+          Text(
+            'Busy-only: opaque availability blocks read via Google '
+            'free/busy — event details never leave the source '
+            'calendar. The type is fixed; to change it, remove this '
+            'feed and set up a new one.',
+            style: AppText.subtitle,
+          ),
+          const SizedBox(height: 24),
+          const SectionEyebrow(
+            'Where this time is spent',
+            color: AppColors.purple,
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Optional, and yours to state — nothing about place ever '
+            'comes out of the source calendar. Pick a place and these '
+            'blocks show it, and a drop-off or pickup that follows one '
+            'gets its travel time measured from here.',
+            style: AppText.subtitle,
+          ),
+          const SizedBox(height: 12),
+          AppCard(
+            child: LocationPickerField(
+              controller: _location,
+              geo: _locationGeo,
+              geocoder: ref.watch(geocoderProvider),
+              onChanged: (_, geo) => setState(() => _locationGeo = geo),
+              label: 'Location',
+              hint: 'e.g. the office',
+            ),
+          ),
+        ] else ...[
+          Text(
+            'Exception-only feeds are empty on normal days and carry only '
+            'deviations; normal days come from the baseline below.',
+            style: AppText.subtitle,
+          ),
+          const SizedBox(height: 12),
+          _Segmented(
+            options: const [
+              ('standard', 'Standard'),
+              ('exception', 'Exception-only'),
+            ],
+            value: _feed.mode,
+            activeColor: _isException ? AppColors.amber : AppColors.indigo,
+            onChanged: _busy ? null : _setMode,
+          ),
+        ],
+        if (_isException) ...[
+          const SizedBox(height: 24),
+          const SectionEyebrow(
+            'Baseline — the normal school day',
+            color: AppColors.amber,
+          ),
+          const SizedBox(height: 12),
+          AppCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (var i = 0; i < 7; i++)
+                      _DayChip(
+                        label: _weekdayLabels[i],
+                        selected: _weekdays.contains(i),
+                        onTap: () => setState(
+                          () => _weekdays.contains(i)
+                              ? _weekdays.remove(i)
+                              : _weekdays.add(i),
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    Expanded(
+                      child: ClockTimePickerField(
+                        label: 'Day starts',
+                        value: _dayStart,
+                        onChanged: (t) => setState(() => _dayStart = t),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: ClockTimePickerField(
+                        label: 'Day ends',
+                        value: _dayEnd,
+                        onChanged: (t) => setState(() => _dayEnd = t),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                LocationPickerField(
+                  controller: _location,
+                  geo: _locationGeo,
+                  geocoder: ref.watch(geocoderProvider),
+                  onChanged: (_, geo) => setState(() => _locationGeo = geo),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          _BaselineChanges(feed: _feed, link: widget.existingLink),
+          AbsenceNoticeSettingsCard(
+            feed: _feed,
+            link: widget.existingLink,
+            member: widget.member,
+          ),
+          const SizedBox(height: 24),
+          _OverridePipeline(
+            feed: _feed,
+            link: widget.existingLink,
+            member: widget.member,
+          ),
+        ] else if (!_feed.isBusy) ...[
+          const SizedBox(height: 24),
+          const SectionEyebrow(
+            'Shared family calendar',
+            color: AppColors.green,
+          ),
+          const SizedBox(height: 12),
+          AppCard(
+            child: SwitchRow(
+              icon: Icons.call_split_rounded,
+              iconColor: AppColors.green,
+              title: 'Route events per person',
+              subtitle:
+                  'One calendar for the whole family — each person keeps '
+                  'only the events that are theirs. It’s a setting on the '
+                  'calendar itself, so it applies to everyone linked to it.',
+              value: _feed.isRouted,
+              onChanged: _busy ? null : _setRouted,
+            ),
+          ),
+          if (_feed.isRouted) ...[
+            const SizedBox(height: 24),
+            _OverridePipeline(
+              feed: _feed,
+              link: widget.existingLink,
+              member: widget.member,
+            ),
+          ] else ...[
+            const SizedBox(height: 16),
+            Text(
+              'Off, this feed passes every event through to '
+              '${widget.member.relationName} as-is. What tasks they generate '
+              'is set in Task rules (Family logistics).',
+              style: AppText.subtitle,
             ),
           ],
+        ],
+        if (_error != null) ...[
+          const SizedBox(height: 16),
+          Text(
+            _error!,
+            style: font(kBodyFont, 13, 500, color: AppColors.coral),
+          ),
+        ],
+        const SizedBox(height: 28),
+        _RemoveButton(label: 'Unlink feed', onTap: _unlink),
+      ],
+    );
+  }
+}
+
+/// The "Save linked feed" bar, pinned above the floating nav pill so it stays
+/// in reach however long the rule list below the baseline grows. It says
+/// whether anything is waiting to be saved, since the rest of the screen
+/// saves as you go and only the baseline/location fields don't.
+class _SaveBar extends StatelessWidget {
+  const _SaveBar({
+    required this.dirty,
+    required this.busy,
+    required this.onSave,
+  });
+  final bool dirty;
+  final bool busy;
+  final VoidCallback onSave;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(16, 10, 10, 10),
+      decoration: BoxDecoration(
+        color: AppColors.card,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(
+          color: dirty
+              ? AppColors.amber.withValues(alpha: 0.6)
+              : AppColors.border,
         ),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x66000000),
+            blurRadius: 18,
+            offset: Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Icon(
+            dirty ? Icons.circle : Icons.check_circle_rounded,
+            size: dirty ? 9 : 16,
+            color: dirty ? AppColors.amber : AppColors.textMuted,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              dirty ? 'Unsaved baseline changes' : 'Baseline saved',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: font(
+                kBodyFont,
+                13,
+                600,
+                color: dirty ? AppColors.textPrimary : AppColors.textMuted,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          SizedBox(
+            width: 108,
+            child: _PrimaryButton(
+              label: 'Save',
+              busy: busy,
+              height: 40,
+              onPressed: dirty && !busy ? onSave : null,
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1461,21 +1600,26 @@ class _PrimaryButton extends StatelessWidget {
     required this.label,
     required this.busy,
     required this.onPressed,
+    this.height = 50,
   });
   final String label;
   final bool busy;
   final VoidCallback? onPressed;
+  final double height;
 
   @override
   Widget build(BuildContext context) {
+    final enabled = onPressed != null || busy;
     return Material(
-      color: AppColors.indigo,
+      color: enabled
+          ? AppColors.indigo
+          : AppColors.indigo.withValues(alpha: 0.28),
       borderRadius: BorderRadius.circular(999),
       child: InkWell(
         onTap: onPressed,
         borderRadius: BorderRadius.circular(999),
         child: Container(
-          height: 50,
+          height: height,
           alignment: Alignment.center,
           child: busy
               ? const SizedBox(

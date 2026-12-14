@@ -100,9 +100,125 @@ void main() {
     await tester.tap(find.text('OK'));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('Save linked feed'));
+    // Nothing changed yet, so there's nothing to save.
+    expect(find.text('Baseline saved'), findsOneWidget);
+
+    // Save only applies once something has changed: add Saturday.
+    await tester.tap(find.text('Sat'));
+    await tester.pumpAndSettle();
+    expect(find.text('Unsaved baseline changes'), findsOneWidget);
+
+    await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
 
     expect(api.lastBaseline, (dayStart: '08:30', dayEnd: '14:45'));
+  });
+
+  Widget harness(_RecordingApiClient api, FeedItem f) => ProviderScope(
+    overrides: [
+      apiClientProvider.overrideWithValue(api),
+      familyProvider.overrideWith((ref) async => 'fam-1'),
+      linkRulesProvider.overrideWith((ref, key) async => const []),
+      baselineChangesProvider.overrideWith((ref, key) async => const []),
+    ],
+    child: MaterialApp(
+      theme: buildAppTheme(),
+      home: Builder(
+        builder: (context) => Scaffold(
+          body: Center(
+            child: TextButton(
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => FeedBaselineScreen(
+                    member: member,
+                    feed: f,
+                    existingLink: link,
+                  ),
+                ),
+              ),
+              child: const Text('open'),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  testWidgets('the save bar stays on screen below a long form', (tester) async {
+    // A phone-sized screen: the rule pipeline pushes the end of the list well
+    // below the fold, but the save bar is pinned.
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(390, 700);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(harness(_RecordingApiClient(), feed));
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Unlink feed').hitTestable(), findsNothing);
+    expect(find.text('Save').hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('leaving with unsaved baseline edits asks first', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(420, 1400);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = _RecordingApiClient();
+    await tester.pumpWidget(harness(api, feed));
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+
+    // Clean: back just leaves.
+    await tester.tap(find.byIcon(Icons.chevron_left_rounded));
+    await tester.pumpAndSettle();
+    expect(find.byType(FeedBaselineScreen), findsNothing);
+
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Sat'));
+    await tester.pumpAndSettle();
+
+    // Dirty: back asks, and "Keep editing" stays put.
+    await tester.tap(find.byIcon(Icons.chevron_left_rounded));
+    await tester.pumpAndSettle();
+    expect(find.text('Discard changes?'), findsOneWidget);
+    await tester.tap(find.text('Keep editing'));
+    await tester.pumpAndSettle();
+    expect(find.byType(FeedBaselineScreen), findsOneWidget);
+    expect(find.text('Unsaved baseline changes'), findsOneWidget);
+
+    // "Discard" leaves without saving.
+    await tester.tap(find.byIcon(Icons.chevron_left_rounded));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Discard'));
+    await tester.pumpAndSettle();
+    expect(find.byType(FeedBaselineScreen), findsNothing);
+    expect(api.lastBaseline, isNull);
+  });
+
+  testWidgets('a standard feed has nothing to save, so no save bar', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(420, 1400);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final standard = FeedItem(
+      id: 'f2',
+      kind: 'ics',
+      mode: 'standard',
+      sourceCalendarName: 'Soccer',
+    );
+    await tester.pumpWidget(harness(_RecordingApiClient(), standard));
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Save'), findsNothing);
+    expect(find.text('Baseline saved'), findsNothing);
+    expect(find.text('Unlink feed'), findsOneWidget);
   });
 }

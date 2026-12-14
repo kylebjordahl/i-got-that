@@ -6,6 +6,7 @@ import 'package:caretaker_app/models.dart';
 import 'package:caretaker_app/screens/assignment_rule_matches_screen.dart';
 import 'package:caretaker_app/screens/assignment_rules_screen.dart';
 import 'package:caretaker_app/screens/email_outputs_section.dart';
+import 'package:caretaker_app/screens/feed_baseline_screen.dart';
 import 'package:caretaker_app/screens/home_screen.dart';
 import 'package:caretaker_app/screens/member_detail_screen.dart';
 import 'package:caretaker_app/screens/me_screen.dart';
@@ -20,6 +21,7 @@ import 'package:caretaker_app/state/notifications.dart';
 import 'package:caretaker_app/theme/app_colors.dart';
 import 'package:caretaker_app/theme/app_theme.dart';
 import 'package:caretaker_app/theme/person_colors.dart';
+import 'package:caretaker_app/widgets/app_bottom_nav.dart';
 import 'package:caretaker_app/widgets/task_row.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
@@ -609,6 +611,106 @@ void main() {
     );
     await tester.pumpAndSettle();
     await capture(tester, key, '10-assignment-rule-editor-preview');
+  });
+
+  testWidgets('render feed setup with its pinned save bar', (tester) async {
+    if (outDir == null) return; // no-op unless explicitly requested
+    await loadFonts();
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(400, 860);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final school = FeedItem(
+      id: 'f9',
+      kind: 'ics',
+      mode: 'exception',
+      sourceCalendarName: 'Lincoln Elementary',
+    );
+    final link = FeedLink(
+      id: 'l9',
+      familyMemberId: 'ada',
+      active: true,
+      weekdayMask: 31,
+      dayStart: '08:30',
+      dayEnd: '14:45',
+      location: '1200 Oak St',
+    );
+    final rules = [
+      for (final (i, v, o) in const [
+        (0, 'no school', 'cancel_day'),
+        (1, 'early release', 'modify_day'),
+        (2, 'teacher workday', 'cancel_day'),
+        (3, 'picture day', 'ignore'),
+        (4, 'community dinner', 'add_event'),
+        (5, 'conferences', 'modify_day'),
+      ])
+        OverrideRule(
+          id: 'or$i',
+          position: i,
+          matchField: 'summary',
+          matchOp: 'contains',
+          matchValue: v,
+          outcome: o,
+        ),
+    ];
+
+    for (final dirty in [false, true]) {
+      final key = GlobalKey();
+      await tester.pumpWidget(
+        ProviderScope(
+          key: UniqueKey(),
+          overrides: [
+            ...overrides(),
+            currentMemberProvider.overrideWith((ref) async => members.first),
+            familyProvider.overrideWith((ref) async => 'fam-1'),
+            linkRulesProvider.overrideWith((ref, key) async => rules),
+            baselineChangesProvider.overrideWith((ref, key) async => const []),
+          ],
+          child: RepaintBoundary(
+            key: key,
+            child: MaterialApp(
+              debugShowCheckedModeBanner: false,
+              theme: buildAppTheme(),
+              themeMode: ThemeMode.dark,
+              home: Stack(
+                children: [
+                  FeedBaselineScreen(
+                    member: members[2],
+                    feed: school,
+                    existingLink: link,
+                  ),
+                  // Stands in for PersistentAppNav, which floats over every
+                  // pushed screen in the app.
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    child: SafeArea(
+                      top: false,
+                      child: AppBottomNav(currentIndex: 2, onSelect: (_) {}),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      if (dirty) {
+        await tester.tap(find.text('Fri'));
+        await tester.pumpAndSettle();
+      }
+      // Scroll down into the rule list: the save bar stays put.
+      await tester.drag(find.byType(ListView).first, const Offset(0, -500));
+      await tester.pumpAndSettle();
+      await capture(
+        tester,
+        key,
+        dirty ? '11-feed-setup-unsaved' : '10-feed-setup-saved',
+      );
+    }
   });
 }
 
