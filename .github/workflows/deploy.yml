@@ -503,12 +503,20 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - uses: ./.github/actions/pnpm-install
+      - name: Warn when the liveness checks are skipped
+        if: vars.DEPLOY_SKIP_LIVENESS_CHECKS == 'true'
+        run: |
+          echo "::warning::DEPLOY_SKIP_LIVENESS_CHECKS is set: this ramp ignores the cronTick and" \
+               "staleFamilies health checks. Delete the repo variable once this release is at 100%" \
+               "(docs/DEPLOYMENT.md § Canary ramp)."
       # Pinned to the new version by header; it is in the deployment at 0%.
       - uses: ./.github/actions/smoke
         with:
           environment: production
           version-id: ${{ needs.deploy.outputs.new_version }}
           artifact-name: smoke-report-production-canary
+          # Repo variable, normally unset. See docs/DEPLOYMENT.md § Canary ramp.
+          skip-liveness: ${{ vars.DEPLOY_SKIP_LIVENESS_CHECKS == 'true' }}
 
   ramp-10:
     name: Ramp → 10%
@@ -574,6 +582,7 @@ jobs:
           GATE_CANARY_VERSION: ${{ needs.deploy.outputs.new_version }}
           GATE_BASELINE_VERSION: ${{ needs.deploy.outputs.old_version }}
           GATE_MINUTES: "60"
+          GATE_SKIP_LIVENESS: ${{ vars.DEPLOY_SKIP_LIVENESS_CHECKS == 'true' }}
         run: node tools/canary-gate.mjs
 
   ramp-50:
@@ -640,6 +649,7 @@ jobs:
           GATE_CANARY_VERSION: ${{ needs.deploy.outputs.new_version }}
           GATE_BASELINE_VERSION: ${{ needs.deploy.outputs.old_version }}
           GATE_MINUTES: "60"
+          GATE_SKIP_LIVENESS: ${{ vars.DEPLOY_SKIP_LIVENESS_CHECKS == 'true' }}
         run: node tools/canary-gate.mjs
 
   ramp-100:
@@ -690,6 +700,7 @@ jobs:
         with:
           environment: production
           artifact-name: smoke-report-production-final
+          skip-liveness: ${{ vars.DEPLOY_SKIP_LIVENESS_CHECKS == 'true' }}
 
   # Opens/closes the `prod-check` issue from the same suite. `job_workflow_ref`
   # of its jobs is prod-check.yml, which the Worker trusts. The grants here cap

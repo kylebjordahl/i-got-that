@@ -1153,6 +1153,31 @@ production` also works.) A deployment left split by an interrupted run makes the
 next release's `deploy` job refuse to start; deploy one good version at 100% by
 hand to clear it.
 
+**Skipping the liveness checks (one-time escape hatch).** `/ops/health`'s
+`cronTick` and `staleFamilies` read `families.last_tick_at`, which is stamped by
+whichever version runs the cron, not by the canary. If the version at 100% never
+stamps it, the column goes stale, every canary smoke and gate fails on it, and
+every release rolls back. That happened from v0.20.0 (which added the column in
+migration 0035) until a v0.20+ release reached 100%: production stayed on
+v0.19.0, which doesn't write the column. To get through:
+
+1. Set the repository variable `DEPLOY_SKIP_LIVENESS_CHECKS` to `true`
+   (Settings → Secrets and variables → Actions → Variables, or
+   `gh variable set DEPLOY_SKIP_LIVENESS_CHECKS --body true`).
+2. Publish a release cut from a commit that contains this switch. Re-running an
+   older release's run uses that tag's workflow files, which don't have it. The
+   canary smoke, both gates and the final smoke ignore those two checks; every
+   other critical check still fails the ramp. The run shows a warning.
+3. Once the release is at 100%, delete the variable
+   (`gh variable delete DEPLOY_SKIP_LIVENESS_CHECKS`). The next cron tick stamps
+   the column, and the scheduled Production check, which never skips, confirms it.
+   Expect that release run's own `post-deploy-check` to fail on those two checks:
+   it runs before the new version's first tick. It opens the `prod-check` issue
+   but does not roll back, and the next scheduled check closes the issue.
+
+Don't leave the variable set: while it is set, a canary that breaks the cron
+gets through.
+
 **What `versions upload` does and doesn't carry.** It uploads the code, the
 static assets (`./public`, built before it as for `wrangler deploy`), bindings and
 `vars`, and inherits existing secrets. It does **not** apply routes/custom

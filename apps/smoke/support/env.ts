@@ -29,6 +29,9 @@ export function smokeConfig() {
     workerName: optional('SMOKE_WORKER_NAME'),
     versionId: optional('SMOKE_VERSION_ID'),
     oidcAudience: optional('SMOKE_OIDC_AUDIENCE'),
+    // One-time escape hatch for the production canary (docs/DEPLOYMENT.md
+    // § Canary ramp): ops-health ignores the cron-liveness checks.
+    skipLiveness: process.env.SMOKE_SKIP_LIVENESS?.trim() === 'true',
   };
 }
 

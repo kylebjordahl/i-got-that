@@ -1,7 +1,7 @@
 // Run with: node --test "tools/**/*.test.mjs"
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateGate } from './canary-gate.mjs';
+import { LIVENESS_CHECKS, evaluateGate } from './canary-gate.mjs';
 
 const NEW = 'new-id';
 const OLD = 'old-id';
@@ -103,4 +103,43 @@ test('custom thresholds are honoured', () => {
   const rows = [row(OLD, 900, 0, 100), row(NEW, 10, 0.5, 100)];
   assert.equal(run(rows, okHealth, { minRequests: 5 }).pass, false);
   assert.equal(run(rows, okHealth, { minRequests: 5, maxRateDelta: 0.6 }).pass, true);
+});
+
+const livenessDown = {
+  ok: false,
+  checks: {
+    cronTick: { ok: false, severity: 'critical', value: {}, threshold: {} },
+    staleFamilies: { ok: false, severity: 'critical', value: {}, threshold: {} },
+    kek: { ok: true, severity: 'critical', value: 'v1', threshold: 'usable' },
+    failingFeeds: { ok: false, severity: 'warning', value: 1, threshold: 0 },
+  },
+};
+
+test('ignoreChecks: failing liveness checks pass with a warning when skipped', () => {
+  const r = run([row(OLD, 900, 0, 200), row(NEW, 100, 0, 200)], livenessDown, {
+    ignoreChecks: LIVENESS_CHECKS,
+  });
+  assert.equal(r.pass, true);
+  assert.match(r.warnings.join('\n'), /Ignoring failing liveness check\(s\) for this run: cronTick, staleFamilies/);
+});
+
+test('ignoreChecks: the same health fails without the skip', () => {
+  const r = run([row(OLD, 900, 0, 200), row(NEW, 100, 0, 200)], livenessDown);
+  assert.equal(r.pass, false);
+  assert.match(r.failures[0], /failing: cronTick, staleFamilies/);
+});
+
+test('ignoreChecks: any other failing critical check still fails', () => {
+  const health = {
+    ...livenessDown,
+    checks: { ...livenessDown.checks, kek: { ok: false, severity: 'critical', value: 'none', threshold: 'usable' } },
+  };
+  const r = run([row(OLD, 900, 0, 200), row(NEW, 100, 0, 200)], health, { ignoreChecks: LIVENESS_CHECKS });
+  assert.equal(r.pass, false);
+  assert.match(r.failures[0], /failing: kek\)/);
+});
+
+test('ignoreChecks: ok:false without a per-check breakdown still fails', () => {
+  const r = run([row(NEW, 100, 0, 1)], { ok: false }, { ignoreChecks: LIVENESS_CHECKS });
+  assert.equal(r.pass, false);
 });

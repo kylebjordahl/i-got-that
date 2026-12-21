@@ -20,6 +20,8 @@
 //   GATE_CANARY_VERSION  new Worker version id
 //   GATE_BASELINE_VERSION previous Worker version id
 //   GATE_MINUTES         window, default 60
+//   GATE_SKIP_LIVENESS   "true" to ignore the cron-liveness health checks
+//                        (LIVENESS_CHECKS) for this run; see evaluateGate
 // Requests are pinned to the canary version with the
 // `Cloudflare-Workers-Version-Overrides` header: only the new version trusts
 // the smoke-production OIDC environment and serves /ops/versions, so letting
@@ -28,6 +30,14 @@
 export const MIN_REQUESTS = 50;
 export const MAX_RATE_DELTA = 0.005; // 0.5 percentage points
 export const MAX_P95_RATIO = 1.3;
+
+/**
+ * /ops/health checks that measure the cron, not the canary: `families.last_tick_at`
+ * is stamped by whichever version runs the scheduled handler. A one-time escape
+ * hatch skips them (repo variable DEPLOY_SKIP_LIVENESS_CHECKS, docs/DEPLOYMENT.md
+ * § Canary ramp) for a baseline that never stamps the column, e.g. v0.19.0.
+ */
+export const LIVENESS_CHECKS = ['cronTick', 'staleFamilies'];
 
 /**
  * @typedef {{ version: string, n: number, rate5xx: number, p95Ms: number }} VersionRow
@@ -46,6 +56,7 @@ const pct = (r) => `${(r * 100).toFixed(2)}%`;
  *   minRequests?: number,
  *   maxRateDelta?: number,
  *   maxP95Ratio?: number,
+ *   ignoreChecks?: string[],
  * }} input
  * @returns {GateResult}
  */
@@ -57,6 +68,7 @@ export function evaluateGate({
   minRequests = MIN_REQUESTS,
   maxRateDelta = MAX_RATE_DELTA,
   maxP95Ratio = MAX_P95_RATIO,
+  ignoreChecks = [],
 }) {
   /** @type {string[]} */ const failures = [];
   /** @type {string[]} */ const warnings = [];
@@ -64,17 +76,27 @@ export function evaluateGate({
 
   // Health is judged first and always: a canary that is serving traffic but
   // reports itself unhealthy fails regardless of how little traffic it has.
-  if (!health || health.ok !== true) {
-    // `checks` is { <name>: { ok, severity, value, threshold } }.
-    const checks = health?.checks && typeof health.checks === 'object' ? health.checks : {};
-    const failing = Object.entries(checks)
-      .filter(([, c]) => c && typeof c === 'object' && c.ok === false && c.severity === 'critical')
-      .map(([name]) => name);
+  // `checks` is { <name>: { ok, severity, value, threshold } }.
+  const checks = health?.checks && typeof health.checks === 'object' ? health.checks : {};
+  const failingCritical = Object.entries(checks)
+    .filter(([, c]) => c && typeof c === 'object' && c.ok === false && c.severity === 'critical')
+    .map(([name]) => name);
+  const ignored = failingCritical.filter((name) => ignoreChecks.includes(name));
+  const failing = failingCritical.filter((name) => !ignoreChecks.includes(name));
+  // With checks to ignore, `ok` is recomputed from the rest; that needs the
+  // per-check breakdown, so a response without it still fails on `ok`.
+  const healthy =
+    !!health &&
+    (health.ok === true || (ignored.length > 0 && failing.length === 0 && Object.keys(checks).length > 0));
+  if (!healthy) {
     failures.push(
       `/ops/health is not ok${failing.length ? ` (failing: ${failing.join(', ')})` : ''}`,
     );
   } else {
     notes.push('/ops/health ok');
+  }
+  if (ignored.length > 0) {
+    warnings.push(`Ignoring failing liveness check(s) for this run: ${ignored.join(', ')}.`);
   }
 
   if (!versions || versions.configured === false) {
@@ -187,7 +209,12 @@ async function main() {
     getJson(`${base}/api/ops/health`, headers),
   ]);
 
-  const result = evaluateGate({ versions, health, canaryId, baselineId });
+  const ignoreChecks = process.env.GATE_SKIP_LIVENESS === 'true' ? LIVENESS_CHECKS : [];
+  if (ignoreChecks.length > 0) {
+    console.log(`::warning::GATE_SKIP_LIVENESS is set: ignoring ${ignoreChecks.join(', ')} for this run.`);
+  }
+
+  const result = evaluateGate({ versions, health, canaryId, baselineId, ignoreChecks });
   for (const n of result.notes) console.log(n);
   for (const w of result.warnings) console.log(`::warning::${w}`);
   for (const f of result.failures) console.log(`::error::${f}`);
