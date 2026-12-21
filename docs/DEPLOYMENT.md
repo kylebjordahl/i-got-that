@@ -1171,6 +1171,9 @@ v0.19.0, which doesn't write the column. To get through:
 3. Once the release is at 100%, delete the variable
    (`gh variable delete DEPLOY_SKIP_LIVENESS_CHECKS`). The next cron tick stamps
    the column, and the scheduled Production check, which never skips, confirms it.
+   Expect that release run's own `post-deploy-check` to fail on those two checks:
+   it runs before the new version's first tick. It opens the `prod-check` issue
+   but does not roll back, and the next scheduled check closes the issue.
 
 Don't leave the variable set: while it is set, a canary that breaks the cron
 gets through.
