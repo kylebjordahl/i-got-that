@@ -23,6 +23,13 @@ inputs:
   artifact-name:
     description: Name of the uploaded report artifact (unique per job in a run)
     required: true
+  skip-liveness:
+    description: >-
+      "true" makes the ops-health test ignore the cron-liveness checks
+      (cronTick, staleFamilies). One-time escape hatch for the production
+      canary; see docs/DEPLOYMENT.md § Canary ramp.
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -55,6 +62,7 @@ runs:
         SMOKE_WORKER_NAME: ${{ inputs.environment == 'production' && 'igt-api-production' || 'igt-api-staging' }}
         SMOKE_OIDC_AUDIENCE: ${{ inputs.environment == 'production' && 'igt-smoke-production' || 'igt-smoke-staging' }}
         SMOKE_VERSION_ID: ${{ inputs.version-id }}
+        SMOKE_SKIP_LIVENESS: ${{ inputs.skip-liveness }}
       # The suite masks the OIDC and session tokens itself; nothing here echoes them.
       run: pnpm nx run @igt/smoke:smoke
 
