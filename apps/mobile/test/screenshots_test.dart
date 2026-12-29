@@ -712,6 +712,51 @@ void main() {
       );
     }
   });
+
+  testWidgets('render busy feed setup', (tester) async {
+    if (outDir == null) return; // no-op unless explicitly requested
+    await loadFonts();
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(400, 980);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final key = GlobalKey();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          ...overrides(),
+          familyProvider.overrideWith((ref) async => 'fam-1'),
+        ],
+        child: RepaintBoundary(
+          key: key,
+          child: MaterialApp(
+            debugShowCheckedModeBanner: false,
+            theme: buildAppTheme(),
+            themeMode: ThemeMode.dark,
+            home: FeedBaselineScreen(
+              member: members.first,
+              feed: FeedItem(
+                id: 'f10',
+                kind: 'google',
+                mode: 'busy',
+                sourceCalendarName: 'Busy (work)',
+                ignoreFullDays: true,
+                timezone: 'America/Los_Angeles',
+              ),
+              existingLink: FeedLink(
+                id: 'l10',
+                familyMemberId: 'mom',
+                active: true,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await capture(tester, key, '17-busy-feed-setup');
+  });
 }
 
 const _shotSchedule = {

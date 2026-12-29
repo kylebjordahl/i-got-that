@@ -13,6 +13,8 @@ import {
   resolveTaskResult,
   ruleMatches,
   subtractIntervals,
+  spansFullDays,
+  startOfLocalDay,
   synthesizeBusy,
   synthesizeException,
   synthesizeStandard,
@@ -218,6 +220,43 @@ describe('source description', () => {
     );
     expect(added).toBeDefined();
     expect(added!.description).toBeNull();
+  });
+});
+
+describe('spansFullDays', () => {
+  const span = (start: string, end: string | null) => ({
+    dtstart: new Date(start),
+    dtend: end === null ? null : new Date(end),
+    allDay: false,
+  });
+  const LA = 'America/Los_Angeles';
+
+  it('is true for one or several local days, and only in that zone', () => {
+    const day = span('2026-07-06T07:00:00Z', '2026-07-07T07:00:00Z');
+    expect(spansFullDays(day, LA)).toBe(true);
+    expect(spansFullDays(day, 'UTC')).toBe(false);
+    expect(spansFullDays(span('2026-07-06T07:00:00Z', '2026-07-09T07:00:00Z'), LA)).toBe(true);
+  });
+
+  it('is false when either end is inside a day, however long the block', () => {
+    expect(spansFullDays(span('2026-07-06T19:00:00Z', '2026-07-07T19:00:00Z'), LA)).toBe(false);
+    expect(spansFullDays(span('2026-07-06T07:00:00Z', '2026-07-07T09:00:00Z'), LA)).toBe(false);
+    expect(spansFullDays(span('2026-07-06T03:00:00Z', '2026-07-07T07:00:00Z'), LA)).toBe(false);
+    expect(spansFullDays(span('2026-07-06T07:00:00Z', null), LA)).toBe(false);
+    expect(spansFullDays(span('2026-07-06T07:00:00Z', '2026-07-06T07:00:00Z'), LA)).toBe(false);
+  });
+
+  it.each([
+    ['LA spring (23h)', LA, '2026-03-08T08:00:00Z', '2026-03-09T07:00:00Z'],
+    ['LA fall (25h)', LA, '2026-11-01T07:00:00Z', '2026-11-02T08:00:00Z'],
+    ['Sydney spring', 'Australia/Sydney', '2026-10-03T14:00:00Z', '2026-10-04T13:00:00Z'],
+    ['Sydney fall', 'Australia/Sydney', '2026-04-04T13:00:00Z', '2026-04-05T14:00:00Z'],
+    // Chile's clocks go forward AT midnight: the day starts at 01:00.
+    ['Santiago spring', 'America/Santiago', '2026-09-06T04:00:00Z', '2026-09-07T03:00:00Z'],
+  ])('handles a DST day: %s', (_name, tz, start, end) => {
+    expect(spansFullDays(span(start, end), tz)).toBe(true);
+    const midday = new Date((Date.parse(start) + Date.parse(end)) / 2);
+    expect(startOfLocalDay(midday, tz).toISOString()).toBe(new Date(start).toISOString());
   });
 });
 

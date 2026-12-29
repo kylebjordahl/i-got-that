@@ -569,6 +569,27 @@ class ApiClient {
     );
   }
 
+  /// Leave a busy feed's full-day blocks off the calendar (or put them back).
+  /// [timezone] says whose midnight counts; without one the server uses the
+  /// feed's or another family calendar's, and answers `timezone_required` when
+  /// there is none. Returns the updated feed.
+  Future<Map<String, dynamic>> setFeedIgnoreFullDays(
+    String familyId,
+    String feedId,
+    bool ignore, {
+    String? timezone,
+  }) async {
+    final res = await _dio.patch<Map<String, dynamic>>(
+      '/families/$familyId/feeds/$feedId',
+      data: {
+        'ignoreFullDays': ignore,
+        if (timezone != null) 'timezone': timezone,
+      },
+      options: _auth,
+    );
+    return res.data!['feed'] as Map<String, dynamic>;
+  }
+
   // --- Dated baseline changes (exception links) ----------------------------
 
   String _baselineChangesBase(String familyId, String feedId, String linkId) =>

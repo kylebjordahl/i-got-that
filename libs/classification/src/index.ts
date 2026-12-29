@@ -487,6 +487,34 @@ export function synthesizeRouted(
 }
 
 /**
+ * The instant `instant`'s calendar day begins in `tz`: local midnight, or the
+ * first instant after it where a DST change skips midnight.
+ */
+export function startOfLocalDay(instant: Date, tz: string): Date {
+  const day = localDay(instant, tz);
+  // The offset in force at UTC midnight can be the wrong side of that day's DST
+  // change, so take it again at the first answer.
+  const first = day.getTime() - tzOffsetMs(tz, day.getTime());
+  const second = new Date(day.getTime() - tzOffsetMs(tz, first));
+  return localDay(second, tz).getTime() === day.getTime() ? second : new Date(first);
+}
+
+/**
+ * Does this span cover whole days and nothing else, i.e. start and end on a day
+ * boundary in `tz`? This is how an all-day event looks through free/busy, which
+ * reports only instants. Judged on boundaries, not length: a DST day is 23 or
+ * 25 hours, and a noon-to-noon block is 24.
+ */
+export function spansFullDays(
+  e: Pick<SourceOccurrence, 'dtstart' | 'dtend' | 'allDay'>,
+  tz: string,
+): boolean {
+  if (e.allDay) return true;
+  if (!e.dtend || e.dtend <= e.dtstart) return false;
+  return [e.dtstart, e.dtend].every((t) => startOfLocalDay(t, tz).getTime() === t.getTime());
+}
+
+/**
  * Busy feed (the calendar-firewall input): occurrences are opaque availability
  * intervals read via Google free/busy — they carry no titles or locations by
  * construction. Each lands on the unified calendar as a detail-free block

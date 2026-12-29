@@ -355,6 +355,7 @@ class FeedItem {
     required this.kind,
     required this.mode,
     this.routed = false,
+    this.ignoreFullDays = false,
     this.url,
     this.sourceCalendarName,
     this.timezone,
@@ -370,6 +371,10 @@ class FeedItem {
   /// split per member by each link's `keep` rules. A property of the feed —
   /// turning it on from any member's copy routes it for everyone linked.
   final bool routed;
+
+  /// Busy feeds only: blocks running midnight to midnight in [timezone] are
+  /// left off the calendar.
+  final bool ignoreFullDays;
   final String? url;
   final String? sourceCalendarName;
   final String? timezone;
@@ -387,18 +392,24 @@ class FeedItem {
   /// A routed shared family calendar (routing only applies to standard feeds).
   bool get isRouted => mode == 'standard' && routed;
 
-  FeedItem copyWith({String? mode, bool? routed, String? sourceCalendarName}) =>
-      FeedItem(
-        id: id,
-        kind: kind,
-        mode: mode ?? this.mode,
-        routed: routed ?? this.routed,
-        url: url,
-        sourceCalendarName: sourceCalendarName ?? this.sourceCalendarName,
-        timezone: timezone,
-        status: status,
-        accountKind: accountKind,
-      );
+  FeedItem copyWith({
+    String? mode,
+    bool? routed,
+    bool? ignoreFullDays,
+    String? sourceCalendarName,
+    String? timezone,
+  }) => FeedItem(
+    id: id,
+    kind: kind,
+    mode: mode ?? this.mode,
+    routed: routed ?? this.routed,
+    ignoreFullDays: ignoreFullDays ?? this.ignoreFullDays,
+    url: url,
+    sourceCalendarName: sourceCalendarName ?? this.sourceCalendarName,
+    timezone: timezone ?? this.timezone,
+    status: status,
+    accountKind: accountKind,
+  );
 
   String get displayName =>
       sourceCalendarName ??
@@ -417,6 +428,7 @@ class FeedItem {
     kind: j['kind'] as String? ?? 'ics',
     mode: j['mode'] as String,
     routed: j['routed'] as bool? ?? false,
+    ignoreFullDays: j['ignoreFullDays'] as bool? ?? false,
     url: j['url'] as String?,
     sourceCalendarName: j['sourceCalendarName'] as String?,
     timezone: j['timezone'] as String?,

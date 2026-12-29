@@ -93,6 +93,18 @@ the existing cron/refresh machinery. The differences, end to end:
   is that an in-progress block reports the window's start rather than its true
   start — free/busy can't reveal the latter without reading further into the
   past than an availability mirror should store.
+  When the feed has a timezone, both bounds are then moved back to that zone's
+  midnight, so an in-progress all-day block is still clipped to a whole day.
+- **Full-day blocks** (`feeds.ignoreFullDays`, off by default; `PATCH
+  /feeds/:feedId`, or the switch on the feed's screen): leaves out blocks that
+  start and end at midnight in the feed's timezone (`spansFullDays`). Free/busy
+  never marks a block as all-day, so the boundaries are the only evidence. The
+  zone comes from the request, else the feed, else another calendar in the
+  family; with none the switch is refused (`timezone_required`). It filters at
+  synthesis, so the intervals stay stored and turning it off restores the blocks
+  without a re-read. **Limit:** an interval is all we get, so if Google reports
+  an all-day event and the meetings inside it as one block, those meetings go
+  with it.
 - **Ingest** (`apps/api/src/services/ingest.ts`) — intervals upsert into
   `source_events` with `icalUid = 'fb:<startISO>/<endISO>'`. Free/busy carries
   no event identity, so the interval *is* the identity — a moved/merged/split

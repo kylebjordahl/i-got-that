@@ -421,6 +421,13 @@ export const UpdateFeedInput = z.object({
    * the mode away from `standard` clears it.
    */
   routed: z.boolean().optional(),
+  /**
+   * Busy feeds only: leave out blocks that cover whole days, midnight to
+   * midnight in the feed's timezone (free/busy never says "all day", only when
+   * a block starts and ends). Turning it on needs a timezone: `timezone` here,
+   * else the feed's own, else one a calendar in the family has reported.
+   */
+  ignoreFullDays: z.boolean().optional(),
   refreshMinutes: z.number().int().min(15).max(10080).optional(),
   status: FeedStatus.optional(),
   /** See `IanaTimezone`. `null` clears an existing manual override. */

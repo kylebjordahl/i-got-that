@@ -239,6 +239,10 @@ export const feeds = sqliteTable(
     // event no link keeps is a single family-level routing decision rather than
     // one per member. `standard` mode only.
     routed: integer('routed', { mode: 'boolean' }).notNull().default(false),
+    // Busy feeds only: leave blocks that run midnight to midnight (in
+    // `timezone`) off the calendar. Applied at synthesis, not ingest, so the
+    // stored intervals stay complete and the switch works both ways at once.
+    ignoreFullDays: integer('ignore_full_days', { mode: 'boolean' }).notNull().default(false),
     // IANA timezone the calendar's wall-clock times are in — auto-detected from
     // the feed's own X-WR-TIMEZONE/VTIMEZONE on sync, or set manually for feeds
     // that never advertise one (e.g. some booking-software ICS exports). Used

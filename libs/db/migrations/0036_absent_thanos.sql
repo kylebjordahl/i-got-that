@@ -1,0 +1,1 @@
+ALTER TABLE `feeds` ADD `ignore_full_days` integer DEFAULT false NOT NULL;

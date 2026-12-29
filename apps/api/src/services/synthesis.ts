@@ -22,6 +22,7 @@ import {
 } from '@igt/db';
 import {
   DAY_MS,
+  spansFullDays,
   startOfUtcDay,
   synthesizeBusy,
   synthesizeException,
@@ -605,7 +606,12 @@ export async function synthesizeFeed(
           pending: routing.unrouted,
         }
       : feed.mode === 'busy'
-        ? synthesizeBusy(linkConfig, occurrences)
+        ? synthesizeBusy(
+            linkConfig,
+            feed.ignoreFullDays
+              ? occurrences.filter((o) => !spansFullDays(o, tz))
+              : occurrences,
+          )
         : feed.mode === 'exception'
           ? synthesizeException(linkConfig, occurrences, rules, window, tz)
           : synthesizeStandard(linkConfig, occurrences);

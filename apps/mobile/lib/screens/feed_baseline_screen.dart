@@ -5,6 +5,7 @@ import '../models.dart';
 import '../services/geocoding.dart';
 import '../state/auth.dart';
 import '../state/family.dart';
+import '../state/notifications.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_text.dart';
 import '../util/format.dart';
@@ -219,6 +220,53 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
     }
   }
 
+  /// Leave a busy feed's full-day blocks out (or put them back). Like routing,
+  /// this belongs to the FEED, so it applies to everyone linked to it.
+  Future<void> _setIgnoreFullDays(bool ignore) async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final familyId = await ref.read(familyProvider.future);
+      // Only turning it on needs to know whose midnight; the phone's zone is
+      // the best answer to that, where the platform can give it.
+      final timezone = ignore
+          ? await ref.read(pushServiceProvider).timezone()
+          : null;
+      final updated = await ref
+          .read(apiClientProvider)
+          .setFeedIgnoreFullDays(
+            familyId,
+            _feed.id,
+            ignore,
+            timezone: timezone,
+          );
+      _refresh();
+      if (!mounted) return;
+      setState(
+        () => _feed = _feed.copyWith(
+          ignoreFullDays: ignore,
+          timezone: updated['timezone'] as String?,
+        ),
+      );
+    } on DioException catch (e) {
+      if (!mounted) return;
+      final data = e.response?.data;
+      setState(
+        () => _error = data is Map && data['error'] == 'timezone_required'
+            ? 'None of your calendars say which time zone they\'re in, so '
+                  'there\'s no way to tell a full day. Turn this on from the '
+                  'iPhone app, which can use the phone\'s time zone.'
+            : '$e',
+      );
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
   Future<void> _save() async {
     setState(() {
       _busy = true;
@@ -422,6 +470,23 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
             'calendar. The type is fixed; to change it, remove this '
             'feed and set up a new one.',
             style: AppText.subtitle,
+          ),
+          const SizedBox(height: 24),
+          const SectionEyebrow('Full days', color: AppColors.amber),
+          const SizedBox(height: 12),
+          AppCard(
+            child: SwitchRow(
+              icon: Icons.event_busy_rounded,
+              iconColor: AppColors.amber,
+              title: 'Ignore full-day blocks',
+              subtitle:
+                  'Leaves out all-day events and anything else that runs '
+                  'midnight to midnight'
+                  '${_feed.ignoreFullDays && _feed.timezone != null ? ' (${_feed.timezone})' : ''}. '
+                  'Applies to everyone linked to this calendar.',
+              value: _feed.ignoreFullDays,
+              onChanged: _busy ? null : _setIgnoreFullDays,
+            ),
           ),
           const SizedBox(height: 24),
           const SectionEyebrow(
