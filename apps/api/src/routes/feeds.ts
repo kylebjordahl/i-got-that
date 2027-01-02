@@ -11,6 +11,8 @@ import {
   inArray,
   linkBaselineChanges,
   linkRules,
+  isNotNull,
+  memberCalendars,
   sourceEvents,
   tasks,
 } from '@igt/db';
@@ -98,6 +100,34 @@ async function probeFreeBusy(
   } catch (err) {
     return err instanceof Error ? err.message : 'freebusy_probe_failed';
   }
+}
+
+/**
+ * A timezone some calendar in the family has reported, for a feed that has none
+ * of its own (free/busy never says). The linked members' target calendars come
+ * first, then any other target calendar, then any other feed.
+ */
+async function familyTimezone(
+  db: ReturnType<typeof getDb>,
+  familyId: string,
+  feedId: string,
+): Promise<string | null> {
+  const linked = await db
+    .select({ memberId: familyMemberFeeds.familyMemberId })
+    .from(familyMemberFeeds)
+    .where(eq(familyMemberFeeds.feedId, feedId));
+  const calendars = await db
+    .select({ memberId: memberCalendars.familyMemberId, timezone: memberCalendars.timezone })
+    .from(memberCalendars)
+    .where(and(eq(memberCalendars.familyId, familyId), isNotNull(memberCalendars.timezone)));
+  const own = calendars.find((cal) => linked.some((l) => l.memberId === cal.memberId));
+  if (own ?? calendars[0]) return (own ?? calendars[0])!.timezone;
+  const other = await db
+    .select({ timezone: feeds.timezone })
+    .from(feeds)
+    .where(and(eq(feeds.familyId, familyId), isNotNull(feeds.timezone)))
+    .limit(1);
+  return other[0]?.timezone ?? null;
 }
 
 /** Mounted under /families/:familyId/feeds (auth applied by parent router). */
@@ -194,14 +224,14 @@ feedRoutes.post('/', requireAdmin, async (c) => {
 
 /**
  * Update an input feed's config (admin). Only `mode` / `routed` /
- * `refreshMinutes` / `status` / `timezone` / `sourceCalendarName` are
+ * `ignoreFullDays` / `refreshMinutes` / `status` / `timezone` / `sourceCalendarName` are
  * editable — the source (ICS url or the account's target calendar) is
  * immutable; change it by deleting and recreating the feed. A mode or
  * routing change resynthesizes the feed (both drive the whole pipeline
  * shape); a timezone change re-ingests it (source_events' own dtstart/dtend
  * may need reinterpreting, not just resynthesizing); a name change
  * resynthesizes so already-generated baseline/busy events pick up the new
- * label right away.
+ * label right away, as does an `ignoreFullDays` change.
  */
 feedRoutes.patch('/:feedId', requireAdmin, async (c) => {
   const parsed = UpdateFeedInput.safeParse(await c.req.json().catch(() => null));
@@ -242,7 +272,20 @@ feedRoutes.patch('/:feedId', requireAdmin, async (c) => {
   const routed = mode === 'standard' ? (d.routed ?? feed.routed) : false;
   const routingChanged = routed !== feed.routed;
 
-  const timezoneChanged = d.timezone !== undefined && d.timezone !== feed.timezone;
+  if (d.ignoreFullDays === true && mode !== 'busy') {
+    return c.json({ error: 'ignore_full_days_requires_busy_feed' }, 400);
+  }
+  const ignoreFullDaysChanged =
+    d.ignoreFullDays !== undefined && d.ignoreFullDays !== feed.ignoreFullDays;
+  // "Midnight to midnight" is meaningless without a zone, and guessing UTC would
+  // look like a switch that does nothing, so refuse to turn it on without one.
+  let timezone = d.timezone;
+  if (ignoreFullDaysChanged && d.ignoreFullDays && !(timezone ?? feed.timezone)) {
+    timezone = await familyTimezone(db, familyId, feed.id);
+    if (!timezone) return c.json({ error: 'timezone_required' }, 400);
+  }
+
+  const timezoneChanged = timezone !== undefined && timezone !== feed.timezone;
   const set: Partial<typeof feeds.$inferInsert> = {};
   if (d.mode !== undefined) set.mode = d.mode;
   if (routingChanged) set.routed = routed;
@@ -259,7 +302,8 @@ feedRoutes.patch('/:feedId', requireAdmin, async (c) => {
       set.suspiciousSince = null;
     }
   }
-  if (d.timezone !== undefined) set.timezone = d.timezone;
+  if (timezone !== undefined) set.timezone = timezone;
+  if (ignoreFullDaysChanged) set.ignoreFullDays = d.ignoreFullDays;
   const nameChanged =
     d.sourceCalendarName !== undefined && d.sourceCalendarName !== feed.sourceCalendarName;
   if (nameChanged) set.sourceCalendarName = d.sourceCalendarName;
@@ -287,6 +331,7 @@ feedRoutes.patch('/:feedId', requireAdmin, async (c) => {
     (d.mode !== undefined && d.mode !== feed.mode) ||
     routingChanged ||
     timezoneChanged ||
+    ignoreFullDaysChanged ||
     nameChanged
   ) {
     await resynthesizeFeed(c, db, updated);
@@ -307,6 +352,7 @@ feedRoutes.get('/', async (c) => {
       sourceCalendarName: feeds.sourceCalendarName,
       mode: feeds.mode,
       routed: feeds.routed,
+      ignoreFullDays: feeds.ignoreFullDays,
       timezone: feeds.timezone,
       refreshMinutes: feeds.refreshMinutes,
       etag: feeds.etag,

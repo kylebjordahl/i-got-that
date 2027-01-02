@@ -4,6 +4,7 @@ import 'package:caretaker_app/screens/feed_baseline_screen.dart';
 import 'package:caretaker_app/state/auth.dart';
 import 'package:caretaker_app/state/family.dart';
 import 'package:caretaker_app/theme/app_theme.dart';
+import 'package:dio/dio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -14,6 +15,20 @@ class _RecordingApiClient extends ApiClient {
   _RecordingApiClient() : super(baseUrl: 'http://test');
 
   ({String? dayStart, String? dayEnd})? lastBaseline;
+  final ignoreFullDays = <bool>[];
+  Object? ignoreFullDaysError;
+
+  @override
+  Future<Map<String, dynamic>> setFeedIgnoreFullDays(
+    String familyId,
+    String feedId,
+    bool ignore, {
+    String? timezone,
+  }) async {
+    if (ignoreFullDaysError case final error?) throw error;
+    ignoreFullDays.add(ignore);
+    return {'timezone': 'America/Los_Angeles'};
+  }
 
   @override
   Future<void> updateMemberLink(
@@ -196,6 +211,43 @@ void main() {
     await tester.enterText(find.byType(TextField), 'The office');
     await tester.pumpAndSettle();
     expect(find.text('Unsaved location changes'), findsOneWidget);
+  });
+
+  testWidgets('a busy feed can ignore full-day blocks', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(420, 1400);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final api = _RecordingApiClient();
+    final options = RequestOptions();
+    api.ignoreFullDaysError = DioException(
+      requestOptions: options,
+      response: Response(
+        requestOptions: options,
+        statusCode: 400,
+        data: {'error': 'timezone_required'},
+      ),
+    );
+    final busy = FeedItem(id: 'f3', kind: 'google', mode: 'busy');
+    await tester.pumpWidget(harness(api, busy));
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+
+    // No zone to be had: says so, and the switch stays off.
+    await tester.tap(find.byType(Switch));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('which time zone'), findsOneWidget);
+    expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
+
+    api.ignoreFullDaysError = null;
+    await tester.tap(find.byType(Switch));
+    await tester.pumpAndSettle();
+    expect(api.ignoreFullDays, [true]);
+    expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
+    expect(find.textContaining('(America/Los_Angeles)'), findsOneWidget);
+    // It saved itself; the bar below is still only about the location.
+    expect(find.text('Location saved'), findsOneWidget);
   });
 
   testWidgets('the save bar stays on screen below a long form', (tester) async {

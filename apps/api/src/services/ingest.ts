@@ -1,4 +1,4 @@
-import { startOfUtcDay } from '@igt/classification';
+import { startOfLocalDay, startOfUtcDay } from '@igt/classification';
 import {
   and,
   type Db,
@@ -99,8 +99,8 @@ const EXPANSION_MARGIN_MS = 15 * 24 * 60 * 60 * 1000;
 /**
  * Busy feeds read 35 days ahead: synthesis consumes only 30, and a short
  * window keeps `freebusy.query` calls cheap. The same window bounds the
- * stale-row reconcile below, so it must stay ≥ the synthesis window — both are
- * measured from the same `startOfUtcDay` anchor, so the 5-day margin is exact.
+ * stale-row reconcile below, so it must stay ≥ the synthesis window. Snapping to
+ * local midnights (`busyIngestWindow`) can cost up to two of the 5 days' margin.
  */
 const BUSY_WINDOW_MS = 35 * 24 * 60 * 60 * 1000;
 
@@ -130,15 +130,25 @@ const BUSY_WINDOW_MS = 35 * 24 * 60 * 60 * 1000;
  * into the past than an availability mirror has any business storing. "Busy
  * from the start of today until it ends" is the honest reading of what Google
  * returned, and unlike the true start it doesn't move.
+ *
+ * With a feed timezone, both bounds move back to that zone's midnight. A bound
+ * at UTC midnight falls mid-afternoon in California, so today's all-day event
+ * would come back clipped to a few hours and `ignoreFullDays` couldn't tell it
+ * was one. Clipped at local midnight it still covers whole days.
  */
-function busyIngestWindow(opts: IngestOptions): {
+function busyIngestWindow(
+  opts: IngestOptions,
+  timezone: string | null,
+): {
   windowStart: Date;
   windowEnd: Date;
 } {
-  const windowStart = opts.windowStart ?? startOfUtcDay(new Date());
+  const tz = timezone ?? 'UTC';
+  const windowStart = opts.windowStart ?? startOfLocalDay(startOfUtcDay(new Date()), tz);
   return {
     windowStart,
-    windowEnd: opts.windowEnd ?? new Date(windowStart.getTime() + BUSY_WINDOW_MS),
+    windowEnd:
+      opts.windowEnd ?? startOfLocalDay(new Date(windowStart.getTime() + BUSY_WINDOW_MS), tz),
   };
 }
 
@@ -559,7 +569,7 @@ async function ingestAccountFeed(
         : undefined);
     if (!accessToken) throw new Error('google feed has no usable access token');
     if (feed.mode === 'busy') {
-      busyWindow = busyIngestWindow(opts);
+      busyWindow = busyIngestWindow(opts, feed.timezone);
       ({ occurrences, timezone } = await fetchGoogleFreeBusy(
         accessToken,
         feed.sourceCalendarId,

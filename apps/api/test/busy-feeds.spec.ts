@@ -7,16 +7,17 @@ import {
   familyMembers,
   feeds,
   getDb,
+  memberCalendars,
   sourceEvents,
   tasks,
 } from '@igt/db';
-import { startOfUtcDay } from '@igt/classification';
+import { startOfLocalDay, startOfUtcDay } from '@igt/classification';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { storeSecret } from '../src/lib/secrets.js';
 import { ingestFeed } from '../src/services/ingest.js';
 import { synthesizeFeed } from '../src/services/synthesis.js';
 import { buildMemberTasks } from '../src/services/task-gen.js';
-import { authed, call, patched, setupFamily, testKeys } from './helpers.js';
+import { authed, call, patched, pinClockTo, setupFamily, testKeys } from './helpers.js';
 
 /**
  * Busy-mode feeds — the free/busy "calendar firewall" input. A work calendar
@@ -585,6 +586,103 @@ describe('busy feeds: routes', () => {
       patched(fam.admin.token, { refreshMinutes: 30 }),
     );
     expect(patch3.status).toBe(200);
+  });
+
+  describe('ignoreFullDays', () => {
+    const LA = 'America/Los_Angeles';
+    // 6 PM on July 6 in LA, already July 7 in UTC.
+    pinClockTo('2026-07-07T01:00:00Z');
+
+    const block = (start: string, end: string) => ({ start: new Date(start), end: new Date(end) });
+    const today = block('2026-07-06T07:00:00Z', '2026-07-07T07:00:00Z');
+    const vacation = block('2026-07-10T07:00:00Z', '2026-07-13T07:00:00Z');
+    const meeting = block('2026-07-08T16:00:00Z', '2026-07-08T17:00:00Z');
+    const starts = async (t: Awaited<ReturnType<typeof setupBusyFeed>>) =>
+      (await t.db.select().from(calendarEvents).where(eq(calendarEvents.linkId, t.link.id)))
+        .map((e) => e.dtstart.toISOString())
+        .sort();
+    const patchFeed = (t: Awaited<ReturnType<typeof setupBusyFeed>>, body: unknown) =>
+      call(`/families/${t.familyId}/feeds/${t.feed.id}`, patched(t.admin.token, body));
+    /** Answer the re-read a new timezone causes, clipped to the asked window like Google. */
+    const stubReread = (busy: { start: Date; end: Date }[]) =>
+      fetchMock
+        .get('https://www.googleapis.com')
+        .intercept({ path: '/calendar/v3/freeBusy', method: 'POST' })
+        .reply(200, ({ body }) => {
+          const { timeMin, timeMax } = JSON.parse(String(body));
+          const [min, max] = [Date.parse(timeMin), Date.parse(timeMax)];
+          return JSON.stringify({
+            calendars: {
+              [WORK_CAL]: {
+                busy: busy.map((b) => ({
+                  start: new Date(Math.max(b.start.getTime(), min)).toISOString(),
+                  end: new Date(Math.min(b.end.getTime(), max)).toISOString(),
+                })),
+              },
+            },
+          });
+        });
+
+    it('drops full-day blocks, today\'s included, and restores them when turned off', async () => {
+      const t = await setupBusyFeed('busy-fulldays@example.com');
+      const all = [today, meeting, vacation];
+      await ingestFeed(t.db, t.feed, { fetchImpl: freeBusyFetch(all), kek: testKeys() });
+      await synthesizeFeed(t.db, t.feed);
+      expect(await starts(t)).toHaveLength(3); // off by default
+
+      stubReread(all);
+      const on = await patchFeed(t, { ignoreFullDays: true, timezone: LA });
+      expect(on.status).toBe(200);
+      const { feed } = (await on.json()) as { feed: { ignoreFullDays: boolean; timezone: string } };
+      expect(feed).toMatchObject({ ignoreFullDays: true, timezone: LA });
+      expect(await starts(t)).toEqual([meeting.start.toISOString()]);
+
+      // The intervals are still stored, so turning it off needs no re-read.
+      expect((await patchFeed(t, { ignoreFullDays: false })).status).toBe(200);
+      expect(await starts(t)).toEqual(all.map((b) => b.start.toISOString()).sort());
+    });
+
+    it('keeps in-window blocks clipped at local midnight', async () => {
+      const t = await setupBusyFeed('busy-fulldays-anchor@example.com');
+      const row = (
+        await t.db.update(feeds).set({ timezone: LA }).where(eq(feeds.id, t.feed.id)).returning()
+      )[0]!;
+      const ongoing = block('2026-07-01T07:00:00Z', '2026-09-30T07:00:00Z');
+      await ingestFeed(t.db, row, { fetchImpl: freeBusyFetch([ongoing]), kek: testKeys() });
+      const stored = await t.db.select().from(sourceEvents).where(eq(sourceEvents.feedId, row.id));
+      expect(stored).toHaveLength(1);
+      for (const bound of [stored[0]!.dtstart, stored[0]!.dtend!]) {
+        expect(startOfLocalDay(bound, LA).toISOString()).toBe(bound.toISOString());
+      }
+    });
+
+    it("falls back to the linked member's calendar timezone, and refuses with none", async () => {
+      const t = await setupBusyFeed('busy-fulldays-tz@example.com');
+      const refused = await patchFeed(t, { ignoreFullDays: true });
+      expect(refused.status).toBe(400);
+      expect(await refused.json()).toMatchObject({ error: 'timezone_required' });
+
+      await t.db.insert(memberCalendars).values({
+        familyId: t.familyId,
+        familyMemberId: t.adminMemberId,
+        targetExternalAccountId: t.account.id,
+        targetMethod: 'google',
+        targetCalendarId: 'primary',
+        timezone: LA,
+      });
+      stubReread([]);
+      const ok = await patchFeed(t, { ignoreFullDays: true });
+      expect(ok.status).toBe(200);
+      expect(((await ok.json()) as { feed: { timezone: string } }).feed.timezone).toBe(LA);
+    });
+
+    it('is refused on a feed that is not busy', async () => {
+      const t = await setupBusyFeed('busy-fulldays-mode@example.com');
+      await t.db.update(feeds).set({ mode: 'standard' }).where(eq(feeds.id, t.feed.id));
+      const res = await patchFeed(t, { ignoreFullDays: true, timezone: LA });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: 'ignore_full_days_requires_busy_feed' });
+    });
   });
 
   it('renames a busy feed and relabels its already-synthesized blocks', async () => {
