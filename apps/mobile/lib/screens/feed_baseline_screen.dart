@@ -220,6 +220,34 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
     }
   }
 
+  /// Which of two zones the calendar's days run in. Null when dismissed.
+  Future<String?> _pickTimezone({
+    required String stored,
+    required String phone,
+  }) => showDialog<String>(
+    context: context,
+    // `dialogContext`: see [_unlink] for why this screen's context won't do.
+    builder: (dialogContext) => SimpleDialog(
+      title: const Text('Which time zone is this calendar in?'),
+      children: [
+        for (final (zone, note) in [
+          (stored, 'Used for this calendar so far'),
+          (phone, 'This phone, right now'),
+        ])
+          SimpleDialogOption(
+            onPressed: () => Navigator.of(dialogContext).pop(zone),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(zone),
+                Text(note, style: AppText.subtitle),
+              ],
+            ),
+          ),
+      ],
+    ),
+  );
+
   /// Leave a busy feed's full-day blocks out (or put them back). Like routing,
   /// this belongs to the FEED, so it applies to everyone linked to it.
   Future<void> _setIgnoreFullDays(bool ignore) async {
@@ -229,11 +257,18 @@ class _FeedBaselineScreenState extends ConsumerState<FeedBaselineScreen> {
     });
     try {
       final familyId = await ref.read(familyProvider.future);
-      // Only turning it on needs to know whose midnight; the phone's zone is
-      // the best answer to that, where the platform can give it.
-      final timezone = ignore
+      // Only turning it on needs to know whose midnight. The phone's zone is
+      // the best first answer, where the platform can give it, but it mustn't
+      // silently replace one the feed already has (the phone may be travelling).
+      var timezone = ignore
           ? await ref.read(pushServiceProvider).timezone()
           : null;
+      final stored = _feed.timezone;
+      if (timezone != null && stored != null && timezone != stored) {
+        if (!mounted) return;
+        timezone = await _pickTimezone(stored: stored, phone: timezone);
+        if (timezone == null) return; // dismissed: leave the switch off
+      }
       final updated = await ref
           .read(apiClientProvider)
           .setFeedIgnoreFullDays(

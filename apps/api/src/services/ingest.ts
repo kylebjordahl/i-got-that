@@ -71,6 +71,16 @@ interface ReaderOutcome {
   feedPatch: Partial<typeof feeds.$inferInsert>;
 }
 
+/**
+ * The feed-row timezone write for what a read detected: nothing when it detected
+ * nothing. `feed` was loaded before the fetch, so writing its timezone back
+ * would undo one saved meanwhile (`PATCH /feeds/:feedId`), and a busy feed, whose
+ * reads never report a zone, would be left judging full days in UTC.
+ */
+function timezonePatch(detected: string | null): Pick<ReaderOutcome['feedPatch'], 'timezone'> {
+  return detected ? { timezone: detected } : {};
+}
+
 /** Default fetch/reconcile window when the caller doesn't pin one — mirrors `@igt/ical`'s own default. */
 const DEFAULT_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
 
@@ -484,7 +494,8 @@ async function ingestIcsFeed(
   // fallback. Reading it only afterwards left a feed's first sync, which has no
   // stored zone yet, resolving floating times in the host zone (UTC on workerd),
   // and flipped every row's contentHash on the next sync once the zone was known.
-  const timezone = extractTimezone(root) ?? feed.timezone;
+  const detectedTimezone = extractTimezone(root);
+  const timezone = detectedTimezone ?? feed.timezone;
   const occurrences = parseAndExpand(root, {
     windowStart,
     windowEnd,
@@ -507,7 +518,7 @@ async function ingestIcsFeed(
       etag: sweep.held ? feed.etag : (etag ?? feed.etag),
       // What this parse expanded through; a later 304 leaves it alone.
       ...(sweep.held ? {} : { expandedThrough: windowEnd }),
-      timezone,
+      ...timezonePatch(detectedTimezone),
       // Backfill the display title from the feed's own X-WR-CALNAME when the
       // user didn't supply one on creation.
       sourceCalendarName: feed.sourceCalendarName ?? extractCalendarName(root),
@@ -595,7 +606,7 @@ async function ingestAccountFeed(
       ...sweepPatch(sweep),
       lastSyncedAt: new Date(),
       status: 'active',
-      timezone: timezone ?? feed.timezone,
+      ...timezonePatch(timezone),
     },
   };
 }

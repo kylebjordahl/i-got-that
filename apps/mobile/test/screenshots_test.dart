@@ -727,6 +727,8 @@ void main() {
         overrides: [
           ...overrides(),
           familyProvider.overrideWith((ref) async => 'fam-1'),
+          apiClientProvider.overrideWithValue(_ShotFeedApi()),
+          pushServiceProvider.overrideWithValue(_ShotTravellingPush()),
         ],
         child: RepaintBoundary(
           key: key,
@@ -756,6 +758,13 @@ void main() {
     );
     await tester.pumpAndSettle();
     await capture(tester, key, '17-busy-feed-setup');
+
+    // Off and on again from a phone in another zone: it asks which to use.
+    await tester.tap(find.byType(Switch));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(Switch));
+    await tester.pumpAndSettle();
+    await capture(tester, key, '18-busy-feed-timezone');
   });
 }
 
@@ -1009,4 +1018,20 @@ class _ShotApiClient extends ApiClient {
       'categories': ['my_tasks'],
     },
   ];
+}
+
+class _ShotFeedApi extends ApiClient {
+  _ShotFeedApi() : super(baseUrl: 'http://test');
+  @override
+  Future<Map<String, dynamic>> setFeedIgnoreFullDays(
+    String familyId,
+    String feedId,
+    bool ignore, {
+    String? timezone,
+  }) async => {'timezone': timezone};
+}
+
+class _ShotTravellingPush extends _ShotPush {
+  @override
+  Future<String?> timezone() async => 'America/New_York';
 }
