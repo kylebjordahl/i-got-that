@@ -656,6 +656,24 @@ describe('busy feeds: routes', () => {
       }
     });
 
+    it('a sync already running when it is turned on does not undo the timezone', async () => {
+      const t = await setupBusyFeed('busy-fulldays-race@example.com');
+      const fetchImpl = (async (...args: Parameters<typeof fetch>) => {
+        // The switch lands while Google is answering; `t.feed` is now stale.
+        await t.db
+          .update(feeds)
+          .set({ timezone: LA, ignoreFullDays: true })
+          .where(eq(feeds.id, t.feed.id));
+        return freeBusyFetch([meeting, vacation])(...args);
+      }) as typeof fetch;
+      await ingestFeed(t.db, t.feed, { fetchImpl, kek: testKeys() });
+
+      const row = (await t.db.select().from(feeds).where(eq(feeds.id, t.feed.id)))[0]!;
+      expect(row).toMatchObject({ timezone: LA, ignoreFullDays: true });
+      await synthesizeFeed(t.db, row);
+      expect(await starts(t)).toEqual([meeting.start.toISOString()]);
+    });
+
     it("falls back to the linked member's calendar timezone, and refuses with none", async () => {
       const t = await setupBusyFeed('busy-fulldays-tz@example.com');
       const refused = await patchFeed(t, { ignoreFullDays: true });

@@ -104,7 +104,9 @@ the existing cron/refresh machinery. The differences, end to end:
   synthesis, so the intervals stay stored and turning it off restores the blocks
   without a re-read. **Limit:** an interval is all we get, so if Google reports
   an all-day event and the meetings inside it as one block, those meetings go
-  with it.
+  with it. Likewise a block that starts partway through a day and ends at a
+  midnight shows until its first day is behind the read window, then drops off:
+  Google clips it to the window, and what is left of it is whole days.
 - **Ingest** (`apps/api/src/services/ingest.ts`) — intervals upsert into
   `source_events` with `icalUid = 'fb:<startISO>/<endISO>'`. Free/busy carries
   no event identity, so the interval *is* the identity — a moved/merged/split

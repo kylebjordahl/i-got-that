@@ -1,8 +1,10 @@
 import 'package:caretaker_app/api/client.dart';
 import 'package:caretaker_app/models.dart';
 import 'package:caretaker_app/screens/feed_baseline_screen.dart';
+import 'package:caretaker_app/services/push.dart';
 import 'package:caretaker_app/state/auth.dart';
 import 'package:caretaker_app/state/family.dart';
+import 'package:caretaker_app/state/notifications.dart';
 import 'package:caretaker_app/theme/app_theme.dart';
 import 'package:dio/dio.dart';
 import 'package:material_ui/material_ui.dart';
@@ -16,6 +18,7 @@ class _RecordingApiClient extends ApiClient {
 
   ({String? dayStart, String? dayEnd})? lastBaseline;
   final ignoreFullDays = <bool>[];
+  final ignoreFullDaysZones = <String?>[];
   Object? ignoreFullDaysError;
 
   @override
@@ -27,7 +30,8 @@ class _RecordingApiClient extends ApiClient {
   }) async {
     if (ignoreFullDaysError case final error?) throw error;
     ignoreFullDays.add(ignore);
-    return {'timezone': 'America/Los_Angeles'};
+    ignoreFullDaysZones.add(timezone);
+    return {'timezone': timezone ?? 'America/Los_Angeles'};
   }
 
   @override
@@ -44,6 +48,14 @@ class _RecordingApiClient extends ApiClient {
   }) async {
     lastBaseline = (dayStart: dayStart, dayEnd: dayEnd);
   }
+}
+
+/// A phone that knows its time zone (only iOS does for real).
+class _ZonedPush extends PushService {
+  const _ZonedPush(this.zone);
+  final String zone;
+  @override
+  Future<String?> timezone() async => zone;
 }
 
 /// Stands in for the client's private "argument omitted" sentinel.
@@ -129,8 +141,13 @@ void main() {
     expect(api.lastBaseline, (dayStart: '08:30', dayEnd: '14:45'));
   });
 
-  Widget harness(_RecordingApiClient api, FeedItem f) => ProviderScope(
+  Widget harness(
+    _RecordingApiClient api,
+    FeedItem f, {
+    PushService push = const PushService(),
+  }) => ProviderScope(
     overrides: [
+      pushServiceProvider.overrideWithValue(push),
       apiClientProvider.overrideWithValue(api),
       familyProvider.overrideWith((ref) async => 'fam-1'),
       linkRulesProvider.overrideWith((ref, key) async => const []),
@@ -248,6 +265,70 @@ void main() {
     expect(find.textContaining('(America/Los_Angeles)'), findsOneWidget);
     // It saved itself; the bar below is still only about the location.
     expect(find.text('Location saved'), findsOneWidget);
+  });
+
+  group('whose midnight, when ignoring full days', () {
+    Future<_RecordingApiClient> turnOn(
+      WidgetTester tester, {
+      String? stored,
+      required String phone,
+    }) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(420, 1400);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final api = _RecordingApiClient();
+      await tester.pumpWidget(
+        harness(
+          api,
+          FeedItem(id: 'f3', kind: 'google', mode: 'busy', timezone: stored),
+          push: _ZonedPush(phone),
+        ),
+      );
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(Switch));
+      await tester.pumpAndSettle();
+      return api;
+    }
+
+    const la = 'America/Los_Angeles';
+    const ny = 'America/New_York';
+
+    testWidgets('a feed with no zone takes the phone\'s', (tester) async {
+      final api = await turnOn(tester, phone: ny);
+      expect(find.byType(SimpleDialog), findsNothing);
+      expect(api.ignoreFullDaysZones, [ny]);
+    });
+
+    testWidgets('the same zone is not asked about', (tester) async {
+      final api = await turnOn(tester, stored: la, phone: la);
+      expect(find.byType(SimpleDialog), findsNothing);
+      expect(api.ignoreFullDaysZones, [la]);
+    });
+
+    for (final pick in [la, ny]) {
+      testWidgets('a different zone is asked about: $pick', (tester) async {
+        final api = await turnOn(tester, stored: la, phone: ny);
+        expect(api.ignoreFullDays, isEmpty);
+        await tester.tap(find.text(pick));
+        await tester.pumpAndSettle();
+        expect(api.ignoreFullDaysZones, [pick]);
+        expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
+      });
+    }
+
+    testWidgets('dismissing the question leaves the switch off', (
+      tester,
+    ) async {
+      final api = await turnOn(tester, stored: la, phone: ny);
+      await tester.tapAt(const Offset(5, 5));
+      await tester.pumpAndSettle();
+      expect(api.ignoreFullDays, isEmpty);
+      final toggle = tester.widget<Switch>(find.byType(Switch));
+      expect(toggle.value, isFalse);
+      expect(toggle.onChanged, isNotNull);
+    });
   });
 
   testWidgets('the save bar stays on screen below a long form', (tester) async {
